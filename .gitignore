@@ -7,7 +7,7 @@
 !/scratch/fanet_simulation*.cc
 !/src/wifi/model/sta-wifi-mac.cc
 !/src/wifi/model/sta-wifi-mac.h
-!/lxc/scripts/sta_sdn_agent.py
+!/lxc_scripts/sta_sdn_agent.py
 !README.md
 # etc...
 
