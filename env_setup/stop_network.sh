@@ -44,4 +44,6 @@ echo "---------------------------------------------------"
 echo "🔥 Restaurando seguridad de Firewalld..."
 firewall-cmd --reload > /dev/null
 
+rm -rf /opt/fanet_shared 2>/dev/null || true
+
 echo "✨ ¡Entorno purgado y listo para la próxima misión!"
