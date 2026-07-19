@@ -2,6 +2,7 @@ import paho.mqtt.client as mqtt
 import json
 import os
 import time
+import sys
 
 # ==========================================
 # CONFIGURACIÓN DE RUTAS
@@ -19,10 +20,10 @@ ultimas_coordenadas = {}
 # CONFIGURACIÓN DEL AGENTE
 # ==========================================
 # Cambiar este ID para cada contenedor (0 para STA1, 1 para STA2...)
-STA_ID = 1 
+STA_ID = sys.argv[1] 
 
 # La IP del servidor MQTT (habitualmente la GCS)
-BROKER_IP = "10.0.1.1" 
+BROKER_IP = "10.0.0.1" 
 
 # Topic específico para esta STA
 MQTT_TOPIC = f"fanet/sdn/handover/sta/{STA_ID}" 
@@ -72,7 +73,7 @@ def forzar_handover(sta_id, uav_id):
     # Cambia la ruta por defecto en el contenedor para que el tráfico vaya por el nuevo UAV
     print(f"[SDN] Actualizando ip...")
     os.system(f"ip addr flush dev eth0")
-    os.system(f"ip addr add 10.0.{uav_id}.{sta_id + 1}/24 dev eth0")
+    os.system(f"ip addr add 10.0.{uav_id}.{str(int(sta_id) + 1)}/24 dev eth0")
     print(f"[SDN] Actualizando tabla de enrutamiento hacia {uav_ip}...")
     os.system(f"ip route add {uav_ip} dev eth0")
     os.system(f"ip route replace default via {uav_ip}")
@@ -97,12 +98,12 @@ def on_message(client, userdata, msg):
     try:
         payload = json.loads(msg.payload.decode('utf-8'))
         target_uav_id = payload.get("target_uav_id")
-        target_uav_ip = payload.get("target_uav_ip")
+        target_uav_ip = f"10.0.{target_uav_id}.1"
         
         print(f"\n[STA {STA_ID}] ORDEN RECIBIDA: Migrar al UAV {target_uav_id} (IP: {target_uav_ip})")
         
         # Registrar el handover en ns-3 y cambiar la ruta IP
-        forzar_handover(STA_ID, target_uav_id, target_uav_ip)
+        forzar_handover(STA_ID, target_uav_id)
 
     except json.JSONDecodeError:
         print(f"[STA {STA_ID}] Error: Payload MQTT inválido. Se esperaba JSON.")

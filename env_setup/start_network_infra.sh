@@ -1,83 +1,124 @@
 #!/bin/bash
 
 # ==============================================================================
-# Script de Despliegue Dinámico FANET (Dual-Link con Subredes Independientes)
+# Script de Despliegue Dinamico FANET (Dual-Link con Subredes Independientes)
+# Topologia: estrella enrutada.
+#   - GCS es el AP de la red de control/backhaul (10.0.0.0/24)
+#   - Cada UAV es STA en el backhaul y AP de su propia red de acceso
+#     (10.0.<uav_id>.0/24)
+#   - Cada STA se reparte en round-robin entre los UAVs:
+#       STA i -> UAV ((i-1) % N_UAVS) + 1
 # ==============================================================================
 
 if [ "$EUID" -ne 0 ]; then
-  echo "❌ Ejecuta este script como root (sudo ./start_network.sh)"
+  echo "❌ Ejecuta este script como root (sudo ./start_network.sh <N_UAVS> <M_STAS>)"
   exit 1
 fi
 
-# --- CONFIGURACIÓN GENERAL ---
-# Puedes añadir "uav3", "sta3", "gcs2", etc. El script se adaptará automáticamente.
-NODES=("gcs1" "uav1" "uav2" "sta1" "sta2")
+# --- ARGUMENTOS ---
+if [ $# -lt 2 ]; then
+  echo "Uso: sudo ./start_network.sh <N_UAVS> <M_STAS>"
+  echo "  N_UAVS : numero de UAVs a desplegar (entero >= 1)"
+  echo "  M_STAS : numero de STAs a desplegar (entero >= 0)"
+  exit 1
+fi
 
-# 1. PRE-CÁLCULO DINÁMICO DE OFFSETS PARA MACs (Lógica NS-3)
-# Contamos cuántos UAVs hay para saber dónde empieza el bloque de red de acceso
-NUM_UAVS=0
-for N in "${NODES[@]}"; do [[ "$N" == uav* ]] && ((NUM_UAVS++)); done
+N_UAVS=$1
+M_STAS=$2
 
-# Función para calcular la MAC según el orden de NS-3
-# $1: nombre del nodo, $2: tipo ("ctrl" para eth0, "acc" para eth1)
+if ! [[ "$N_UAVS" =~ ^[0-9]+$ ]] || [ "$N_UAVS" -lt 1 ]; then
+  echo "❌ N_UAVS debe ser un entero >= 1"
+  exit 1
+fi
+if ! [[ "$M_STAS" =~ ^[0-9]+$ ]]; then
+  echo "❌ M_STAS debe ser un entero >= 0"
+  exit 1
+fi
+
+# --- RUTA DEL PROYECTO NS-3 (AJUSTA ESTO A TU ENTORNO) ---
+NS3_DIR="./"
+NS3_SCRIPT="fanet_simulation_infra_dev"
+
+# --- CONFIGURACION GENERAL ---
+NODES=("gcs1")
+for ((i = 1; i <= N_UAVS; i++)); do NODES+=("uav$i"); done
+for ((i = 1; i <= M_STAS; i++)); do NODES+=("sta$i"); done
+
+# Devuelve el UAV (1..N_UAVS) asignado a una STA dada (round-robin),
+# con el MISMO criterio que usa el .cc para elegir el SSID de cada STA.
+get_assigned_uav() {
+    local sta_id=$1
+    echo $(( (sta_id - 1) % N_UAVS + 1 ))
+}
+
+# Funcion para calcular la MAC segun el orden EXACTO de Install() en NS-3:
+#   1) AP de control del GCS                  -> 1 dispositivo   (MAC 1)
+#   2) STA de control de cada UAV (uav1..uavN) -> N dispositivos (MAC 2..N+1)
+#   3) AP de acceso de cada UAV   (uav1..uavN) -> N dispositivos (MAC N+2..2N+1)
+#   4) STA de acceso de cada STA  (sta1..staM) -> M dispositivos (MAC 2N+2..2N+M+1)
+# $1: nombre del nodo, $2: tipo ("ctrl" para eth0 de gcs/uav, "acc" para eth1 de uav / eth0 de sta)
 get_ns3_mac() {
     local node=$1
     local type=$2
     local id=$(echo "$node" | grep -o -E '[0-9]+')
     [ -z "$id" ] && id=1
-    
+
     local mac_int=0
     if [[ "$node" == gcs* ]]; then
         mac_int=1  # GCS es el primero en Install()
     elif [[ "$node" == uav* ]]; then
         if [ "$type" == "ctrl" ]; then
-            mac_int=$((1 + id)) # Bloque control UAVs: MAC 2, 3...
+            mac_int=$((1 + id))                # Bloque control UAVs
         else
-            # Bloque Acceso: Empieza después de GCS(1) + UAVs_Ctrl(NUM_UAVS)
-            # Cada par (UAV_i, STA_i) consume 2 MACs. El UAV es la primera (AP).
-            mac_int=$((1 + NUM_UAVS + (id-1)*2 + 1))
+            mac_int=$((1 + N_UAVS + id))        # Bloque APs de acceso (todos los UAV primero)
         fi
     elif [[ "$node" == sta* ]]; then
-        # La STA es la segunda del par en el bloque de acceso
-        mac_int=$((1 + NUM_UAVS + (id-1)*2 + 2))
+        mac_int=$((1 + 2 * N_UAVS + id))        # Bloque STAs de acceso (despues de todos los AP)
     fi
     printf "00:00:00:00:00:%02x" $mac_int
 }
 
-echo "🚀 Iniciando despliegue de la red FANET (Dual-Link enrutado)..."
+echo "🚀 Iniciando despliegue de la red FANET (Dual-Link enrutado): $N_UAVS UAV(s), $M_STAS STA(s)..."
+
+mkdir -p /opt/fanet_shared
+touch /opt/fanet_shared/nodes_coords.txt
+touch /opt/fanet_shared/topology.txt
+chmod -R 777 /opt/fanet_shared
+cp ./lxc_scripts/sta_sdn_agent.py /opt/fanet_shared/
 
 for NODE in "${NODES[@]}"; do
     echo "==================================================="
-    
-    # Extraer el ID numérico
+
+    # Extraer el ID numerico
     ID=$(echo "$NODE" | grep -o -E '[0-9]+')
     if [ -z "$ID" ]; then ID=1; fi
     HEX_ID=$(printf "%02x" $ID)
 
     IS_UAV=0
 
-    # 1. Determinar Configuración según el Rol
+    # 1. Determinar Configuracion segun el Rol
     if [[ "$NODE" == uav* ]]; then
         BASE_CONTAINER="uav_base"
-        IP_ADDR="10.0.0.$((10 + ID))"
-        IP_ADDR_ACC="10.0.${ID}.1"
-        
+        IP_ADDR="10.0.0.$((ID + 1))"      # eth0: STA en el backhaul 10.0.0.0/24
+        IP_ADDR_ACC="10.0.${ID}.1"        # eth1: AP de su propia red de acceso 10.0.<id>.0/24
+
         TAP_MAC="00:00:00:00:20:$HEX_ID"
-        
+
         MAC_ADDR_ACC=$(get_ns3_mac "$NODE" "acc")
         TAP_MAC_ACC="00:00:00:00:21:$HEX_ID"
         IS_UAV=1
-        
+
     elif [[ "$NODE" == sta* ]]; then
         BASE_CONTAINER="sta_base"
-        IP_ADDR="10.0.${ID}.20"
-        
+        ASSIGNED_UAV=$(get_assigned_uav "$ID")
+        IP_ADDR="10.0.${ASSIGNED_UAV}.$((1 + ID))"   # subred de acceso del UAV asignado, host unico por ID global
+
         TAP_MAC="00:00:00:00:30:$HEX_ID"
-        
+
     elif [[ "$NODE" == gcs* ]]; then
         BASE_CONTAINER="gcs_base"
-        IP_ADDR="10.0.0.$((250 + ID))"
-        
+        IP_ADDR="10.0.0.1"    # AP del backhaul
+
         TAP_MAC="00:00:00:00:10:$HEX_ID"
     else
         echo "   ⚠️  Tipo de nodo desconocido: $NODE. Saltando..."
@@ -91,9 +132,10 @@ for NODE in "${NODES[@]}"; do
 
     echo "=== Desplegando Nodo: $NODE ==="
     echo "    Red Primaria -> IP: $IP_ADDR | MAC: $MAC_ADDR"
-    if [ $IS_UAV -eq 1 ]; then 
+    if [ $IS_UAV -eq 1 ]; then
         echo "    Red Acceso   -> IP: $IP_ADDR_ACC | MAC: $MAC_ADDR_ACC (AP)"
     fi
+    [[ "$NODE" == sta* ]] && echo "    Asociada al UAV -> uav${ASSIGNED_UAV}"
 
     # 1. LIMPIEZA PREVIA
     if lxc-info -n "$NODE" > /dev/null 2>&1; then
@@ -103,7 +145,7 @@ for NODE in "${NODES[@]}"; do
         rm -rf "/var/lib/lxc/$NODE"
     fi
 
-    # 2. CONFIGURAR RED EN FEDORA (HOST) - INTERFAZ 0
+    # 2. CONFIGURAR RED EN EL HOST - INTERFAZ 0
     echo "    ⚙️  Configurando Bridge $BR_NAME y TAP $TAP_NAME..."
     ip link delete $TAP_NAME 2>/dev/null || true
     ip link delete $BR_NAME 2>/dev/null || true
@@ -136,7 +178,7 @@ for NODE in "${NODES[@]}"; do
     echo "    📦 Clonando $BASE_CONTAINER -> $NODE..."
     lxc-copy -n "$BASE_CONTAINER" -N "$NODE"
 
-    # 4. CONSTRUIR EL ARCHIVO DE CONFIGURACIÓN LXC
+    # 4. CONSTRUIR EL ARCHIVO DE CONFIGURACION LXC
     mkdir -p "/var/lib/lxc/$NODE/rootfs"
     CONFIG_FILE="/var/lib/lxc/$NODE/config"
 
@@ -150,7 +192,10 @@ lxc.net.0.type = veth
 lxc.net.0.flags = up
 lxc.net.0.link = $BR_NAME
 lxc.net.0.ipv4.address = $IP_ADDR/24
-lxc.net.0.hwaddr = $MAC_ADDR" > "$CONFIG_FILE"
+lxc.net.0.hwaddr = $MAC_ADDR
+
+# Carpeta compartida con el host
+lxc.mount.entry = /opt/fanet_shared mnt/shared none bind,create=dir 0 0" > "$CONFIG_FILE"
 
     # Interfaz 1 (Solo si es UAV)
     if [ $IS_UAV -eq 1 ]; then
@@ -171,7 +216,7 @@ lxc.net.1.hwaddr = $MAC_ADDR_ACC" >> "$CONFIG_FILE"
     sysctl -w net.ipv6.conf.$TAP_NAME.disable_ipv6=1 > /dev/null 2>&1
     sysctl -w net.ipv6.conf.$BR_NAME.disable_ipv6=1 > /dev/null 2>&1
     lxc-attach -n $NODE -- sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
-    
+
     ip link set dev $TAP_NAME address $TAP_MAC
     ip link set $TAP_NAME master $BR_NAME
     ip link set dev $TAP_NAME promisc on
@@ -183,14 +228,14 @@ lxc.net.1.hwaddr = $MAC_ADDR_ACC" >> "$CONFIG_FILE"
         firewall-cmd --permanent --zone=trusted --add-interface="$BR_NAME_ACC" > /dev/null 2>&1
         sysctl -w net.ipv6.conf.$TAP_NAME_ACC.disable_ipv6=1 > /dev/null 2>&1
         sysctl -w net.ipv6.conf.$BR_NAME_ACC.disable_ipv6=1 > /dev/null 2>&1
-        
+
         ip link set dev $TAP_NAME_ACC address $TAP_MAC_ACC
         ip link set $TAP_NAME_ACC master $BR_NAME_ACC
         ip link set dev $TAP_NAME_ACC promisc on
         ip link set dev $BR_NAME_ACC promisc on
         ip link set dev $TAP_NAME_ACC up
-        
-        # Activar IP Forwarding
+
+        # Activar IP Forwarding (el UAV enruta entre backhaul y su red de acceso)
         lxc-attach -n $NODE -- sysctl -w net.ipv4.ip_forward=1 > /dev/null 2>&1
     fi
 
@@ -198,12 +243,12 @@ lxc.net.1.hwaddr = $MAC_ADDR_ACC" >> "$CONFIG_FILE"
 done
 
 # ==============================================================================
-# 6. INYECCIÓN DE TABLAS ARP (Totalmente Dinámica)
+# 6. INYECCION DE TABLAS ARP (Totalmente Dinamica)
 # ==============================================================================
 echo "==================================================="
 echo "🗺️  Esperando a que las interfaces asienten (2s)..."
 sleep 2
-echo "🗺️  Inyectando tablas ARP estáticas dinámicamente..."
+echo "🗺️  Inyectando tablas ARP estaticas dinamicamente..."
 
 # A. Agrupar los nodos que pertenecen a la Red de Control (GCS y UAVs)
 CONTROL_NODES=()
@@ -213,78 +258,69 @@ for NODE in "${NODES[@]}"; do
     fi
 done
 
-# B. Malla de la Red de Control (Todos los nodos de control se conocen entre sí)
+# B. Malla de la Red de Control (Todos los nodos de control se conocen entre si)
 for SRC_NODE in "${CONTROL_NODES[@]}"; do
     for DEST_NODE in "${CONTROL_NODES[@]}"; do
         if [ "$SRC_NODE" != "$DEST_NODE" ]; then
-            # Calcular la IP y MAC del destino
             DEST_ID=$(echo "$DEST_NODE" | grep -o -E '[0-9]+')
             if [ -z "$DEST_ID" ]; then DEST_ID=1; fi
-            DEST_HEX_ID=$(printf "%02x" $DEST_ID)
 
             if [[ "$DEST_NODE" == gcs* ]]; then
-                DEST_IP="10.0.0.$((250 + DEST_ID))"
+                DEST_IP="10.0.0.1"
             elif [[ "$DEST_NODE" == uav* ]]; then
-                DEST_IP="10.0.0.$((10 + DEST_ID))"
+                DEST_IP="10.0.0.$((DEST_ID + 1))"
             fi
 
             DEST_MAC=$(get_ns3_mac "$DEST_NODE" "ctrl")
-            # Inyectar regla ARP en el nodo origen apuntando al nodo destino
             lxc-attach -n "$SRC_NODE" -- ip neigh replace "$DEST_IP" lladdr "$DEST_MAC" dev eth0 2>/dev/null
         fi
     done
 done
 echo "    ✅ Red de Control (GCS <-> UAVs): Malla ARP completada."
 
-# C. Enlaces de la Red de Acceso (UAV_x <-> STA_x)
+# C. Enlaces de la Red de Acceso (UAV <-> STAs asociadas, round-robin)
 for NODE in "${NODES[@]}"; do
-    if [[ "$NODE" == uav* ]]; then
-        ID=$(echo "$NODE" | grep -o -E '[0-9]+')
-        if [ -z "$ID" ]; then ID=1; fi
-        HEX_ID=$(printf "%02x" $ID)
-        
-        STA_NODE="sta$ID"
+    if [[ "$NODE" == sta* ]]; then
+        STA_ID=$(echo "$NODE" | grep -o -E '[0-9]+')
+        [ -z "$STA_ID" ] && STA_ID=1
+        ASSIGNED_UAV=$(get_assigned_uav "$STA_ID")
+        UAV_NODE="uav${ASSIGNED_UAV}"
 
-        # Verificar si la estación (staX) asociada al dron (uavX) está en la lista de despliegue
-        if [[ " ${NODES[*]} " =~ " ${STA_NODE} " ]]; then
-            UAV_ACC_IP="10.0.${ID}.1"
-            UAV_ACC_MAC=$(get_ns3_mac "$NODE" "acc")
-            
-            STA_ACC_IP="10.0.${ID}.20"
-            STA_ACC_MAC=$(get_ns3_mac "$STA_NODE" "acc")
+        UAV_ACC_IP="10.0.${ASSIGNED_UAV}.1"
+        UAV_ACC_MAC=$(get_ns3_mac "$UAV_NODE" "acc")
 
-            # El dron conoce a la estación
-            lxc-attach -n "$NODE" -- ip neigh replace "$STA_ACC_IP" lladdr "$STA_ACC_MAC" dev eth1 2>/dev/null
-            # La estación conoce al dron
-            lxc-attach -n "$STA_NODE" -- ip neigh replace "$UAV_ACC_IP" lladdr "$UAV_ACC_MAC" dev eth0 2>/dev/null
-        fi
+        STA_ACC_IP="10.0.${ASSIGNED_UAV}.$((20 + STA_ID))"
+        STA_ACC_MAC=$(get_ns3_mac "$NODE" "acc")
+
+        # El dron conoce a la estacion
+        lxc-attach -n "$UAV_NODE" -- ip neigh replace "$STA_ACC_IP" lladdr "$STA_ACC_MAC" dev eth1 2>/dev/null
+        # La estacion conoce al dron
+        lxc-attach -n "$NODE" -- ip neigh replace "$UAV_ACC_IP" lladdr "$UAV_ACC_MAC" dev eth0 2>/dev/null
     fi
 done
 echo "    ✅ Redes de Acceso (UAVs <-> STAs): Pares ARP completados."
 
 # ==============================================================================
-# 7. ENRUTAMIENTO ESTÁTICO (IP ROUTE)
+# 7. ENRUTAMIENTO ESTATICO (IP ROUTE)
 # ==============================================================================
 echo "==================================================="
 echo "🛤️  Configurando Tablas de Enrutamiento (Ping Inter-Subred)..."
 
-
 for NODE in "${NODES[@]}"; do
     if [[ "$NODE" == sta* ]]; then
-        # A. Configurar Default Gateway para las STAs
-        ID=$(echo "$NODE" | grep -o -E '[0-9]+')
-        [ -z "$ID" ] && ID=1
-        # Todo el tráfico desconocido sale por el UAV
-        lxc-attach -n "$NODE" -- ip route add default via "10.0.${ID}.1" 2>/dev/null
+        # A. Configurar Default Gateway para las STAs (via el UAV que tienen asignado)
+        STA_ID=$(echo "$NODE" | grep -o -E '[0-9]+')
+        [ -z "$STA_ID" ] && STA_ID=1
+        ASSIGNED_UAV=$(get_assigned_uav "$STA_ID")
+        lxc-attach -n "$NODE" -- ip route add default via "10.0.${ASSIGNED_UAV}.1" 2>/dev/null
     elif [[ "$NODE" == uav* ]]; then
-        # B. Enseñar a la Red de Control cómo llegar a las subredes de las STAs
+        # B. Enseñar a la Red de Control como llegar a la subred de acceso de este UAV
         DST_ID=$(echo "$NODE" | grep -o -E '[0-9]+')
         [ -z "$DST_ID" ] && DST_ID=1
-        
-        SUBNET="10.0.${DST_ID}.0/24"
-        GATEWAY="10.0.0.$((10 + DST_ID))"
 
-        # Inyectar ruta en GCS y resto de UAVs
+        SUBNET="10.0.${DST_ID}.0/24"
+        GATEWAY="10.0.0.$((DST_ID + 1))"
+
         for SRC_NODE in "${CONTROL_NODES[@]}"; do
             if [ "$SRC_NODE" != "$NODE" ]; then
                 lxc-attach -n "$SRC_NODE" -- ip route add "$SUBNET" via "$GATEWAY" 2>/dev/null
@@ -292,7 +328,7 @@ for NODE in "${NODES[@]}"; do
         done
     fi
 done
-echo "    ✅ Enrutamiento dinámico configurado correctamente."
+echo "    ✅ Enrutamiento dinamico configurado correctamente."
 
 # ==============================================================================
 # 8. REGLAS FINALES Y FIREWALL
@@ -308,4 +344,13 @@ sysctl -w net.bridge.bridge-nf-call-ip6tables=0 > /dev/null 2>&1
 sleep 1
 firewall-cmd --reload > /dev/null
 
-echo "🎉 Enjambre dinámico completado con éxito. ¡Todo listo para NS-3!"
+echo "🎉 Enjambre dinamico completado con exito ($N_UAVS UAV(s), $M_STAS STA(s))."
+
+# ==============================================================================
+# 9. LANZAR NS-3 CON EL MISMO NUMERO DE UAVs / STAs
+#    Ajusta NS3_DIR / NS3_SCRIPT / el comando de build (./ns3, waf, etc.) a tu entorno.
+# ==============================================================================
+echo "==================================================="
+echo "🌐 Lanzando simulacion NS-3..."
+cd "$NS3_DIR" || { echo "❌ No se encuentra NS3_DIR=$NS3_DIR, ajusta la variable al inicio del script"; exit 1; }
+./ns3 run "$NS3_SCRIPT --numUAVs=$N_UAVS --numSTAs=$M_STAS"

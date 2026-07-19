@@ -7,22 +7,23 @@
 #include <fstream>
 #include <string>
 #include <sstream>
+#include <vector>
 
 using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE ("FanetDualLink");
 
 // ==========================================
-// WATCHDOG: SINCRONIZACIÓN CON PYTHON (V2 - Archivos Separados)
+// WATCHDOG: SINCRONIZACION CON PYTHON (V2 - Archivos Separados)
 // ==========================================
 void cleanTopologyFile(std::string pathTopology) {
     std::ofstream ofs(pathTopology, std::ofstream::out | std::ofstream::trunc);
     ofs.close();
 }
 
-void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas, 
+void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
                            NetDeviceContainer* staAccessDevs, NetDeviceContainer* uavAccessDevs) {
-    
+
     // Rutas absolutas hacia la carpeta compartida con LXC
     std::string pathCoords = "/opt/fanet_shared/nodes_coords.txt";
     std::string pathTopology = "/opt/fanet_shared/topology.txt";
@@ -33,16 +34,16 @@ void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
     if (fileCoords.is_open()) {
         while (std::getline(fileCoords, line)) {
             if (line.empty() || line[0] == '#') continue;
-            
+
             char tipo[20];
             int id1;
             double x, y, z;
-            
+
             if (sscanf(line.c_str(), "%[^,],%d,%lf,%lf,%lf", tipo, &id1, &x, &y, &z) == 5) {
                 Ptr<Node> targetNode = nullptr;
-                if (std::string(tipo) == "UAV" && id1 < uavs->GetN()) targetNode = uavs->Get(id1);
-                else if (std::string(tipo) == "STA" && id1 < stas->GetN()) targetNode = stas->Get(id1);
-                
+                if (std::string(tipo) == "UAV" && id1 >= 0 && id1 < (int)uavs->GetN()) targetNode = uavs->Get(id1);
+                else if (std::string(tipo) == "STA" && id1 >= 0 && id1 < (int)stas->GetN()) targetNode = stas->Get(id1);
+
                 if (targetNode) {
                     Ptr<MobilityModel> mob = targetNode->GetObject<MobilityModel>();
                     if (mob) mob->SetPosition(Vector(x, y, z));
@@ -57,12 +58,14 @@ void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
     if (fileTopology.is_open()) {
         while (std::getline(fileTopology, line)) {
             if (line.empty() || line[0] == '#') continue;
-            
+
             int idSta, idUav;
             if (sscanf(line.c_str(), "HANDOVER,%d,%d", &idSta, &idUav) == 2) {
                 std::cout << "[SDN] Procesando Handover: STA=" << idSta << ", UAV=" << idUav << std::endl;
-                if (idSta < staAccessDevs->GetN()+1 && idUav < uavAccessDevs->GetN()+1) {   
-                    // Extraemos la MAC del nuevo UAV desde tu array de dispositivos
+                // idSta / idUav son 1-indexados (igual que los nombres sta1..staM / uav1..uavN)
+                if (idSta >= 1 && idSta <= (int)staAccessDevs->GetN() &&
+                    idUav >= 1 && idUav <= (int)uavAccessDevs->GetN()) {
+                    // Extraemos la MAC del nuevo UAV desde el array de dispositivos de acceso
                     Ptr<WifiNetDevice> targetUavDev = DynamicCast<WifiNetDevice>(uavAccessDevs->Get(idUav-1));
                     Mac48Address targetBssid = targetUavDev->GetMac()->GetAddress();
                     std::cout << "New BSSID: " << targetBssid << std::endl;
@@ -74,8 +77,8 @@ void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
                     // Si el BSSID es diferente, disparamos la puerta trasera
                     if (currentBssid != targetBssid) {
                         std::cout << "[SDN] Forzando Hard Handover hacia MAC: " << targetBssid << std::endl;
-                        
-                        // ¡Tu nueva función personalizada!
+
+                        // Funcion personalizada de handover forzado
                         staMac->SetNewAssociation(targetBssid);
                     }
                     std::cout << "Current BSSID after: " << staMac->GetBssid(0) << std::endl;
@@ -102,24 +105,26 @@ int main (int argc, char *argv[])
   cmd.AddValue ("numSTAs", "Number of ground stations (STAs) in the FANET", numSTAs);
   cmd.Parse (argc, argv);
 
+  NS_ASSERT_MSG (numUAVs >= 1, "Se requiere al menos 1 UAV (numUAVs >= 1)");
+
   GlobalValue::Bind ("SimulatorImplementationType", StringValue ("ns3::RealtimeSimulatorImpl"));
   GlobalValue::Bind ("ChecksumEnabled", BooleanValue (true));
 
   // ==========================================
-  // 1. CREACIÓN DE NODOS
+  // 1. CREACION DE NODOS
   // ==========================================
-  NodeContainer gcsNode;    gcsNode.Create (1);  // gcs1
-  NodeContainer uavNodes;   uavNodes.Create (numUAVs); // uav1, uav2
-  NodeContainer staNodes;   staNodes.Create (numSTAs); // sta1, sta2
+  NodeContainer gcsNode;    gcsNode.Create (1);        // gcs1
+  NodeContainer uavNodes;   uavNodes.Create (numUAVs);  // uav1..uavN
+  NodeContainer staNodes;   staNodes.Create (numSTAs);  // sta1..staM
 
   // ==========================================
-  // 2. CONFIGURACIÓN DE MOVILIDAD
+  // 2. CONFIGURACION DE MOVILIDAD
   // ==========================================
   MobilityHelper mobility;
   Ptr<ListPositionAllocator> positionAlloc = CreateObject<ListPositionAllocator> ();
   positionAlloc->Add (Vector (0.0, 0.0, 0.0));    // GCS en el origen
-  
-  // Posiciones iniciales temporales (luego las sobrescribe Python)
+
+  // Posiciones iniciales temporales (luego las sobrescribe el watchdog)
   for (uint32_t i = 0; i < numUAVs; ++i) {
     positionAlloc->Add (Vector (rand() % 20 - 10, rand() % 20 - 10, 10.0));
   }
@@ -129,28 +134,35 @@ int main (int argc, char *argv[])
 
   mobility.SetPositionAllocator (positionAlloc);
   mobility.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
-  
+
   mobility.Install (gcsNode);
   mobility.Install (uavNodes);
   mobility.Install (staNodes);
 
   // ==========================================
-  // 3. CAPA FÍSICA Y CANALES
+  // 3. CAPA FISICA Y CANALES
   // ==========================================
   YansWifiChannelHelper channelControl = YansWifiChannelHelper::Default ();
   YansWifiChannelHelper channelAccess = YansWifiChannelHelper::Default ();
 
-  YansWifiPhyHelper phyControl; 
+  YansWifiPhyHelper phyControl;
   phyControl.SetChannel (channelControl.Create ());
-  
-  YansWifiPhyHelper phyAccess;  
+
+  YansWifiPhyHelper phyAccess;
   phyAccess.SetChannel (channelAccess.Create ());
 
   WifiHelper wifi;
   wifi.SetStandard (WIFI_STANDARD_80211n);
 
   // ==========================================
-  // 4. RED 1: ENLACE DE CONTROL
+  // 4. RED 1: ENLACE DE CONTROL / BACKHAUL (GCS = AP, cada UAV = STA)
+  //
+  // IMPORTANTE - orden de creacion de dispositivos: NS-3 asigna las MACs de
+  // forma automatica y secuencial en el orden en que se llama a wifi.Install().
+  // start_network.sh reproduce EXACTAMENTE este orden para poder fijar en LXC
+  // la misma MAC que NS-3 le va a asignar a cada nodo/interfaz:
+  //   1) AP de control del GCS                  -> MAC ...01
+  //   2) STA de control de cada UAV (uav1..uavN) -> MAC ...02 .. (N+1)
   // ==========================================
   WifiMacHelper macControl;
   Ssid ssidControl = Ssid ("FANET-GCS-Control");
@@ -162,33 +174,48 @@ int main (int argc, char *argv[])
   NetDeviceContainer uavControlDevices = wifi.Install (phyControl, macControl, uavNodes);
 
   // ==========================================
-  // 5. RED 2: ENLACES DE ACCESO LOCAL
+  // 5. RED 2: ENLACES DE ACCESO LOCAL (cada UAV = AP de su propia red)
+  //
+  // Continua la numeracion de MACs:
+  //   3) AP de acceso de cada UAV (uav1..uavN)   -> MAC ...(N+2) .. (2N+1)
+  //   4) STA de acceso de cada STA (sta1..staM)  -> MAC ...(2N+2) .. (2N+M+1)
+  //
+  // Reparto STA -> UAV en round-robin: STA i (1-indexado) se asocia al UAV
+  // ((i-1) % numUAVs) + 1. start_network.sh usa el mismo criterio para saber
+  // en que subred de acceso (10.0.<uav_id>.0/24) debe vivir cada STA.
   // ==========================================
   WifiMacHelper macAccess;
   NetDeviceContainer uavAccessDevices;
   NetDeviceContainer staAccessDevices;
+  std::vector<Ssid> uavAccessSsids (numUAVs);
 
-  // UAV1 y STA1
-  Ssid ssidUav1 = Ssid ("UAV1-Access");
-  macAccess.SetType ("ns3::ApWifiMac", "Ssid", SsidValue (ssidUav1));
-  uavAccessDevices.Add (wifi.Install (phyAccess, macAccess, uavNodes.Get (0))); 
+  // 3) APs de acceso de todos los UAVs primero (mantiene el orden de MAC predecible)
+  for (uint32_t i = 0; i < numUAVs; ++i) {
+    std::ostringstream ssidName;
+    ssidName << "UAV" << (i + 1) << "-Access";
+    uavAccessSsids[i] = Ssid (ssidName.str ());
 
-  macAccess.SetType ("ns3::StaWifiMac", "Ssid", SsidValue (ssidUav1), "ActiveProbing", BooleanValue (true));
-  staAccessDevices.Add (wifi.Install (phyAccess, macAccess, staNodes.Get (0))); 
+    macAccess.SetType ("ns3::ApWifiMac", "Ssid", SsidValue (uavAccessSsids[i]));
+    uavAccessDevices.Add (wifi.Install (phyAccess, macAccess, uavNodes.Get (i)));
+  }
 
-  // UAV2 y STA2
-  Ssid ssidUav2 = Ssid ("UAV2-Access");
-  macAccess.SetType ("ns3::ApWifiMac", "Ssid", SsidValue (ssidUav2));
-  uavAccessDevices.Add (wifi.Install (phyAccess, macAccess, uavNodes.Get (1))); 
+  // 4) STAs de acceso, cada una unida al SSID del UAV que le corresponde
+  for (uint32_t i = 0; i < numSTAs; ++i) {
+    uint32_t uavIndex = i % numUAVs; // STA(i+1) -> UAV(uavIndex+1)
 
-  macAccess.SetType ("ns3::StaWifiMac", "Ssid", SsidValue (ssidUav2), "ActiveProbing", BooleanValue (true));
-  staAccessDevices.Add (wifi.Install (phyAccess, macAccess, staNodes.Get (1))); 
+    macAccess.SetType ("ns3::StaWifiMac", "Ssid", SsidValue (uavAccessSsids[uavIndex]), "ActiveProbing", BooleanValue (true));
+    staAccessDevices.Add (wifi.Install (phyAccess, macAccess, staNodes.Get (i)));
+  }
 
-  phyAccess.EnablePcap ("captura-uav", uavAccessDevices.Get (0));
-  phyAccess.EnablePcap ("captura-sta", staAccessDevices.Get (0));
+  for (uint32_t i = 0; i < numUAVs; ++i) {
+    phyAccess.EnablePcap ("captura-uav" + std::to_string (i + 1), uavAccessDevices.Get (i));
+  }
+  for (uint32_t i = 0; i < numSTAs; ++i) {
+    phyAccess.EnablePcap ("captura-sta" + std::to_string (i + 1), staAccessDevices.Get (i));
+  }
 
   // ==========================================
-  // 6. INTEGRACIÓN CON TAP-BRIDGE (LXC)
+  // 6. INTEGRACION CON TAP-BRIDGE (LXC)
   // ==========================================
   TapBridgeHelper tapBridge;
   tapBridge.SetAttribute ("Mode", StringValue (mode));
@@ -196,23 +223,24 @@ int main (int argc, char *argv[])
   tapBridge.SetAttribute ("DeviceName", StringValue ("tap-gcs1"));
   tapBridge.Install (gcsNode.Get (0), gcsDevice.Get (0));
 
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-uav1"));
-  tapBridge.Install (uavNodes.Get (0), uavControlDevices.Get (0));
+  for (uint32_t i = 0; i < numUAVs; ++i) {
+    std::ostringstream tapCtrl;
+    tapCtrl << "tap-uav" << (i + 1);
+    tapBridge.SetAttribute ("DeviceName", StringValue (tapCtrl.str ()));
+    tapBridge.Install (uavNodes.Get (i), uavControlDevices.Get (i));
 
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-uav2"));
-  tapBridge.Install (uavNodes.Get (1), uavControlDevices.Get (1));
+    std::ostringstream tapAcc;
+    tapAcc << "tap-uav" << (i + 1) << "-a";
+    tapBridge.SetAttribute ("DeviceName", StringValue (tapAcc.str ()));
+    tapBridge.Install (uavNodes.Get (i), uavAccessDevices.Get (i));
+  }
 
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-uav1-a"));
-  tapBridge.Install (uavNodes.Get (0), uavAccessDevices.Get (0));
-
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-uav2-a"));
-  tapBridge.Install (uavNodes.Get (1), uavAccessDevices.Get (1));
-
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-sta1"));
-  tapBridge.Install (staNodes.Get (0), staAccessDevices.Get (0));
-
-  tapBridge.SetAttribute ("DeviceName", StringValue ("tap-sta2"));
-  tapBridge.Install (staNodes.Get (1), staAccessDevices.Get (1)); 
+  for (uint32_t i = 0; i < numSTAs; ++i) {
+    std::ostringstream tapSta;
+    tapSta << "tap-sta" << (i + 1);
+    tapBridge.SetAttribute ("DeviceName", StringValue (tapSta.str ()));
+    tapBridge.Install (staNodes.Get (i), staAccessDevices.Get (i));
+  }
 
   // ==========================================
   // 7. LIMPIANDO DEL ENTORNO
@@ -225,10 +253,11 @@ int main (int argc, char *argv[])
   outTop << "# HANDOVER,ID_STA,ID_UAV\n";
   outTop.close();
 
-  // Iniciar el Watchdog a los 1.0 segundos de simulación
+  // Iniciar el Watchdog a los 1.0 segundos de simulacion
   Simulator::Schedule (Seconds (1.0), &SincronizarSimulador, &uavNodes, &staNodes, &staAccessDevices, &uavAccessDevices);
 
-  std::cout << "🌐 Iniciando FANET Dual-Link en NS-3 (Tiempo real)..." << std::endl;
+  std::cout << "🌐 Iniciando FANET Dual-Link en NS-3 (" << numUAVs << " UAV(s), "
+            << numSTAs << " STA(s), tiempo real)..." << std::endl;
   Simulator::Stop (Seconds (3600.0));
   Simulator::Run ();
   Simulator::Destroy ();
