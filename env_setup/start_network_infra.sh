@@ -313,6 +313,7 @@ for NODE in "${NODES[@]}"; do
         [ -z "$STA_ID" ] && STA_ID=1
         ASSIGNED_UAV=$(get_assigned_uav "$STA_ID")
         lxc-attach -n "$NODE" -- ip route add default via "10.0.${ASSIGNED_UAV}.1" 2>/dev/null
+        lxc-attach -n "$NODE" -- python3 /mnt/shared/sta_sdn_agent.py $STA_ID >/dev/null &
     elif [[ "$NODE" == uav* ]]; then
         # B. Enseñar a la Red de Control como llegar a la subred de acceso de este UAV
         DST_ID=$(echo "$NODE" | grep -o -E '[0-9]+')
@@ -352,5 +353,18 @@ echo "🎉 Enjambre dinamico completado con exito ($N_UAVS UAV(s), $M_STAS STA(s
 # ==============================================================================
 echo "==================================================="
 echo "🌐 Lanzando simulacion NS-3..."
-cd "$NS3_DIR" || { echo "❌ No se encuentra NS3_DIR=$NS3_DIR, ajusta la variable al inicio del script"; exit 1; }
-./ns3 run "$NS3_SCRIPT --numUAVs=$N_UAVS --numSTAs=$M_STAS"
+if [ ! -d "$NS3_DIR" ]; then
+    echo "❌ No se encuentra NS3_DIR=$NS3_DIR, ajusta la variable al inicio del script"
+    exit 1
+fi
+ 
+NS3_USER="${SUDO_USER:-}"
+if [ -z "$NS3_USER" ] || [ "$NS3_USER" == "root" ]; then
+    echo "⚠️  No se pudo determinar un usuario no-root (SUDO_USER vacio o root)."
+    echo "    Ejecuta manualmente, como tu usuario normal (NO root):"
+    echo "      cd \"$NS3_DIR\" && ./ns3 run \"$NS3_SCRIPT --numUAVs=$N_UAVS --numSTAs=$M_STAS\""
+    exit 0
+fi
+ 
+echo "    Ejecutando como usuario '$NS3_USER' (--enable-sudo puede pedir su contraseña)..."
+sudo -u "$NS3_USER" -H bash -c "cd '$NS3_DIR' && ./ns3 run '$NS3_SCRIPT --mode=UseLocal --numUAVs=$N_UAVS --numSTAs=$M_STAS'"
