@@ -126,7 +126,7 @@ if __name__ == "__main__":
         try:
             client.connect(BROKER_IP, 1883, 60)
             break
-        except ConnectionRefusedError:
+        except (ConnectionRefusedError, TimeoutError, OSError) as e:
             print(f"[STA {STA_ID}] Broker no disponible en {BROKER_IP}. Reintentando en 5s...")
             time.sleep(5)
 

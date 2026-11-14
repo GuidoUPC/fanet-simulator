@@ -39,6 +39,23 @@ fi
 NS3_DIR="./"
 NS3_SCRIPT="fanet_simulation_infra_dev"
 
+# --- LIMITES DE RECURSOS PARA LAS STA ---
+# Las STA solo corren sta_sdn_agent.py: un cliente MQTT casi siempre inactivo,
+# que como mucho procesa 1 mensaje/seg y escribe unas decenas de bytes. No
+# necesitan mas de un par de decenas de MB reales; se deja margen para el
+# arranque del contenedor y picos puntuales.
+STA_MEM_MAX="96M"          # limite duro (hard limit) de RAM
+STA_MEM_HIGH="64M"         # umbral "soft": por encima de esto el kernel empieza a reclamar memoria antes de matar el proceso
+STA_CPU_QUOTA="10000 100000"  # 10% de una CPU (periodo 100ms, cuota 10ms)
+STA_PIDS_MAX="64"          # limite de procesos/hilos (python + hilo de red de paho-mqtt)
+
+# --- CONFIGURACION DEL AUTOPILOTO (ArduPilot SITL) EN CADA UAV ---
+ARDUPILOT_DIR="/home/uavsim/ardupilot"                  # ruta del repo/build de ardupilot DENTRO del contenedor uav_base
+SITL_HOME="-35.363261,149.165230,584,353"       # lat,lon,alt,heading de home (formato de sim_vehicle.py -l)
+SITL_SPEEDUP=1                                  # factor de velocidad de la simulacion (1 = tiempo real)
+SITL_BOOT_STAGGER=2                             # segundos de espera entre el arranque de cada SITL (evita saturar CPU al lanzar varios a la vez)
+
+
 # --- CONFIGURACION GENERAL ---
 NODES=("gcs1")
 for ((i = 1; i <= N_UAVS; i++)); do NODES+=("uav$i"); done
@@ -85,6 +102,7 @@ touch /opt/fanet_shared/nodes_coords.txt
 touch /opt/fanet_shared/topology.txt
 chmod -R 777 /opt/fanet_shared
 cp ./lxc_scripts/sta_sdn_agent.py /opt/fanet_shared/
+cp ./lxc_scripts/uav_sdn_agent.py /opt/fanet_shared/
 
 for NODE in "${NODES[@]}"; do
     echo "==================================================="
@@ -207,6 +225,18 @@ lxc.net.1.ipv4.address = $IP_ADDR_ACC/24
 lxc.net.1.hwaddr = $MAC_ADDR_ACC" >> "$CONFIG_FILE"
     fi
 
+    # Limites de recursos (cgroup2) solo para las STA: solo corren un cliente
+    # MQTT ligero (sta_sdn_agent.py), asi que se les recorta memoria/CPU/PIDs
+    # para poder desplegar muchas mas sin quedarse sin RAM en el host.
+    if [[ "$NODE" == sta* ]]; then
+        echo "
+lxc.cgroup2.memory.max = $STA_MEM_MAX
+lxc.cgroup2.memory.high = $STA_MEM_HIGH
+lxc.cgroup2.memory.swap.max = 0
+lxc.cgroup2.pids.max = $STA_PIDS_MAX
+lxc.cgroup2.cpu.max = $STA_CPU_QUOTA" >> "$CONFIG_FILE"
+    fi
+
     # 5. ARRANCAR CONTENEDOR
     echo "    🚀 Iniciando contenedor $NODE..."
     lxc-start -n "$NODE" -d
@@ -313,7 +343,6 @@ for NODE in "${NODES[@]}"; do
         [ -z "$STA_ID" ] && STA_ID=1
         ASSIGNED_UAV=$(get_assigned_uav "$STA_ID")
         lxc-attach -n "$NODE" -- ip route add default via "10.0.${ASSIGNED_UAV}.1" 2>/dev/null
-        lxc-attach -n "$NODE" -- python3 /mnt/shared/sta_sdn_agent.py $STA_ID >/dev/null &
     elif [[ "$NODE" == uav* ]]; then
         # B. Enseñar a la Red de Control como llegar a la subred de acceso de este UAV
         DST_ID=$(echo "$NODE" | grep -o -E '[0-9]+')
@@ -348,9 +377,46 @@ firewall-cmd --reload > /dev/null
 echo "🎉 Enjambre dinamico completado con exito ($N_UAVS UAV(s), $M_STAS STA(s))."
 
 # ==============================================================================
+# 8b. ARRANCAR AUTOPILOTO (ArduPilot SITL) Y AGENTE SDN EN CADA UAV
+# ==============================================================================
+for UAV in $(seq 1 $N_UAVS); do
+    echo "==================================================="
+    echo "🛩️  Iniciando ArduPilot SITL en uav$UAV..."
+
+    # Arranca ArduCopter SITL con sim_vehicle.py, mandando su MAVLink por UDP
+    # a 127.0.0.1:14550 dentro del PROPIO contenedor (cada uav* tiene su propia
+    # red de namespaces, asi que no hay colision de puertos entre UAVs).
+    # uav_sdn_agent.py escucha justo ahi (MAVLINK_CONN = "udpin:0.0.0.0:14550").
+    lxc-attach -n "uav$UAV" -- bash -c "cd '$ARDUPILOT_DIR' && exec ./Tools/autotest/sim_vehicle.py -v ArduCopter -I $((UAV - 1)) -A "--serial0=udpclient:127.0.0.1:14550" --no-mavproxy --speedup=$SITL_SPEEDUP -l '$SITL_HOME'" > "/opt/fanet_shared/sitl_uav${UAV}.log" 2>&1 &
+
+    sleep "$SITL_BOOT_STAGGER"
+
+    echo "📡 Iniciando agente SDN/autopiloto en uav$UAV..."
+    # uav_sdn_agent.py se queda esperando el heartbeat de SITL (wait_heartbeat),
+    # asi que no hace falta esperar a que ArduPilot termine de arrancar del todo.
+    lxc-attach -n "uav$UAV" -- bash -c "source /home/uavsim/venv-ardupilot/bin/activate && python3 /mnt/shared/uav_sdn_agent.py $UAV" > "/opt/fanet_shared/uav_sdn_agent_${UAV}.log" 2>&1 &
+done
+echo "    ✅ SITL + agente SDN lanzados en los $N_UAVS UAV(s) (logs en /opt/fanet_shared/)."
+
+for STA in $(seq 1 $M_STAS); do
+    echo "==================================================="
+    echo "📡 Iniciando agente SDN en sta$STA..."
+    lxc-attach -n "sta$STA" -- python3 /mnt/shared/sta_sdn_agent.py $STA > /dev/null 2>&1 &
+done 
+
+# ==============================================================================
 # 9. LANZAR NS-3 CON EL MISMO NUMERO DE UAVs / STAs
 #    Ajusta NS3_DIR / NS3_SCRIPT / el comando de build (./ns3, waf, etc.) a tu entorno.
+#
+#    ./ns3 se niega a ejecutarse como root ("Refusing to run as root"), asi que
+#    aunque este script corre como root (lo necesita para LXC/bridges), el
+#    lanzamiento de ns3 se hace como el usuario normal que invoco sudo, con
+#    --enable-sudo para que ns3 pida (o use, si hay regla NOPASSWD, ver mas
+#    abajo) sudo internamente solo para el helper que si necesita privilegios
+#    (tap-creator).
 # ==============================================================================
+
+
 echo "==================================================="
 echo "🌐 Lanzando simulacion NS-3..."
 if [ ! -d "$NS3_DIR" ]; then
