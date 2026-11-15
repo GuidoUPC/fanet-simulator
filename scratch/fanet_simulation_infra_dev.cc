@@ -152,8 +152,11 @@ int main (int argc, char *argv[])
   phyAccess.SetChannel (channelAccess.Create ());
 
   WifiHelper wifi;
-  wifi.SetStandard (WIFI_STANDARD_80211n);
-
+  // Wi-Fi 7 (IEEE 802.11be / EHT). Requiere ns-3 >= 3.40.
+  // Se mantiene un unico enlace (sin MLO): cada nodo sigue teniendo 1 PHY por
+  // dispositivo, asi que el orden/numero de MACs automaticas de NS-3 no cambia
+  // y start_network*.sh sigue calculando las mismas direcciones.
+  wifi.SetStandard (WIFI_STANDARD_80211be);
   // ==========================================
   // 4. RED 1: ENLACE DE CONTROL / BACKHAUL (GCS = AP, cada UAV = STA)
   //
@@ -241,7 +244,7 @@ int main (int argc, char *argv[])
     tapBridge.SetAttribute ("DeviceName", StringValue (tapSta.str ()));
     tapBridge.Install (staNodes.Get (i), staAccessDevices.Get (i));
   }
-
+  
   // ==========================================
   // 7. LIMPIANDO DEL ENTORNO
   // ==========================================
@@ -252,6 +255,22 @@ int main (int argc, char *argv[])
   std::ofstream outTop ("/opt/fanet_shared/topology.txt", std::ofstream::trunc);
   outTop << "# HANDOVER,ID_STA,ID_UAV\n";
   outTop.close();
+
+  auto describe = [](const char* name, uint32_t id, Ptr<NetDevice> nd) {
+  Ptr<WifiNetDevice> d = DynamicCast<WifiNetDevice>(nd);
+  Ptr<WifiPhy> phy = d->GetPhy();
+  std::cout << name << id
+              << " | EHT=" << (d->GetEhtConfiguration() ? "si" : "NO")
+              << " | 80211be=" << (phy->GetStandard() == WIFI_STANDARD_80211be ? "si" : "NO")
+              << " | canal=" << (uint32_t) phy->GetChannelNumber()
+              << " | ancho=" << phy->GetChannelWidth() << " MHz" << std::endl;
+  };
+  describe("GCS", 1, gcsDevice.Get(0));
+  for (uint32_t i = 0; i < numUAVs; ++i) {
+    describe("UAV-ctrl", i + 1, uavControlDevices.Get(i));
+    describe("UAV-acc", i + 1, uavAccessDevices.Get(i));
+  }
+  for (uint32_t i = 0; i < numSTAs; ++i) describe("STA", i + 1, staAccessDevices.Get(i));
 
   // Iniciar el Watchdog a los 1.0 segundos de simulacion
   Simulator::Schedule (Seconds (1.0), &SincronizarSimulador, &uavNodes, &staNodes, &staAccessDevices, &uavAccessDevices);
