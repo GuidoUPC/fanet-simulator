@@ -1,283 +1,227 @@
-# The Network Simulator, Version 3
+# Entorno de simulación FANET (NS-3 + LXC + ArduPilot SITL)
 
-[![codecov](https://codecov.io/gh/nsnam/ns-3-dev-git/branch/master/graph/badge.svg)](https://codecov.io/gh/nsnam/ns-3-dev-git/branch/master/)
-[![Gitlab CI](https://gitlab.com/nsnam/ns-3-dev/badges/master/pipeline.svg)](https://gitlab.com/nsnam/ns-3-dev/-/pipelines)
-[![Github CI](https://github.com/nsnam/ns-3-dev-git/actions/workflows/per_commit.yml/badge.svg)](https://github.com/nsnam/ns-3-dev-git/actions)
+Framework para simular una FANET (red ad hoc de drones) con **nodos reales en contenedores LXC** conectados a una **red Wi-Fi 7 simulada en NS-3** mediante `TapBridge`. El número de UAVs y de estaciones de tierra se elige al arrancar.
 
-[![Latest Release](https://gitlab.com/nsnam/ns-3-dev/-/badges/release.svg)](https://gitlab.com/nsnam/ns-3-dev/-/releases)
+- **1 GCS** (`gcs1`): estación de control, punto de acceso (AP) de la red de backhaul y broker MQTT. Desde aquí se gestiona la red.
+- **N UAVs** (`uav1` … `uavN`): cada uno ejecuta ArduPilot SITL y un agente Python (`uav_sdn_agent.py`). Tienen dos interfaces: estación (STA) en el backhaul y AP de su propia red de acceso.
+- **M STAs** (`sta1` … `staM`): estaciones de tierra, cada una asociada a un UAV. Ejecutan `sta_sdn_agent.py`.
 
-## License
+## 1. Arquitectura
 
-This software is licensed under the terms of the GNU General Public License v2.0 only (GPL-2.0-only).
-See the LICENSE file for more details.
-
-## Table of Contents
-
-* [Overview](#overview-an-open-source-project)
-* [Software overview](#software-overview)
-* [Getting ns-3](#getting-ns-3)
-* [Building ns-3](#building-ns-3)
-* [Testing ns-3](#testing-ns-3)
-* [Running ns-3](#running-ns-3)
-* [ns-3 Documentation](#ns-3-documentation)
-* [Working with the Development Version of ns-3](#working-with-the-development-version-of-ns-3)
-* [Contributing to ns-3](#contributing-to-ns-3)
-* [Reporting Issues](#reporting-issues)
-* [Asking Questions](#asking-questions)
-* [ns-3 App Store](#ns-3-app-store)
-
-> **NOTE**: Much more substantial information about ns-3 can be found at
-<https://www.nsnam.org>
-
-## Overview: An Open Source Project
-
-ns-3 is a free open source project aiming to build a discrete-event
-network simulator targeted for simulation research and education.
-This is a collaborative project; we hope that
-the missing pieces of the models we have not yet implemented
-will be contributed by the community in an open collaboration
-process. If you would like to contribute to ns-3, please check
-the [Contributing to ns-3](#contributing-to-ns-3) section below.
-
-This README excerpts some details from a more extensive
-tutorial that is maintained at:
-<https://www.nsnam.org/documentation/latest/>
-
-## Software overview
-
-From a software perspective, ns-3 consists of a number of C++
-libraries organized around different topics and technologies.
-Programs that actually run simulations can be written in
-either C++ or Python; the use of Python is enabled by
-[runtime C++/Python bindings](https://cppyy.readthedocs.io/en/latest/).  Simulation programs will
-typically link or import the ns `core` library and any additional
-libraries that they need.  ns-3 requires a modern C++ compiler
-installation (g++ or clang++) and the [CMake](https://cmake.org) build system.
-Most ns-3 programs are single-threaded; there is some limited
-support for parallelization using the [MPI](https://www.nsnam.org/docs/models/html/distributed.html) framework.
-ns-3 can also run in a real-time emulation mode by binding to an
-Ethernet device on the host machine and generating and consuming
-packets on an actual network.  The ns-3 APIs are documented
-using [Doxygen](https://www.doxygen.nl).
-
-The code for the framework and the default models provided
-by ns-3 is built as a set of libraries. The libraries maintained
-by the open source project can be found in the `src` directory.
-Users may extend ns-3 by adding libraries to the build;
-third-party libraries can be found on the [ns-3 App Store](https://www.nsnam.org)
-or elsewhere in public Git repositories, and are usually added to the `contrib` directory.
-
-## Getting ns-3
-
-ns-3 can be obtained by either downloading a released source
-archive, or by cloning the project's
-[Git repository](https://gitlab.com/nsnam/ns-3-dev.git).
-
-Starting with ns-3 release version 3.45, there are two versions
-of source archives that are published with each release:
-
-1. ns-3.##.tar.bz2
-1. ns-allinone-3.##.tar.bz2
-
-The first archive is simply a compressed archive of the same code
-that one can obtain by checking out the release tagged code from
-the ns-3-dev Git repository.  The second archive consists of
-ns-3 plus additional contributed modules that are maintained outside
-of the main ns-3 open source project but that have been reviewed
-by maintainers and lightly tested for compatibility with the
-release.  The contributed modules included in the `allinone` release
-will change over time as new third-party libraries emerge while others
-may lose compatibility with the ns-3 mainline (e.g., if they become
-unmaintained).
-
-## Building ns-3
-
-As mentioned above, ns-3 uses the CMake build system, but
-the project maintains a customized wrapper around CMake
-called the `ns3` tool.  This tool provides a
-[Waf-like](https://waf.io) API
-to the underlying CMake build manager.
-To build the set of default libraries and the example
-programs included in this package, you need to use the
-`ns3` tool. This tool provides a Waf-like API to the
-underlying CMake build manager.
-Detailed information on how to use `ns3` is included in the
-[quick start guide](doc/installation/source/quick-start.rst).
-
-Before building ns-3, you must configure it.
-This step allows the configuration of the build options,
-such as whether to enable the examples, tests and more.
-
-To configure ns-3 with examples and tests enabled,
-run the following command on the ns-3 main directory:
-
-```shell
-./ns3 configure --enable-examples --enable-tests
+```
+                         Backhaul 10.0.0.0/24  (Wi-Fi 7, SSID FANET-GCS-Control)
+        ┌──────────────────────────────────────────────────────────┐
+        │                    gcs1 (AP, 10.0.0.1)                   │
+        │                    broker MQTT :1883                     │
+        └───────────────┬──────────────────────────┬───────────────┘
+                        │ STA                      │ STA
+                 uav1 (10.0.0.2)            uav2 (10.0.0.3)
+                 AP acceso 10.0.1.1         AP acceso 10.0.2.1
+                 SSID UAV1-Access           SSID UAV2-Access
+                        │                          │
+                  sta1, sta3 …               sta2, sta4 …
+                (10.0.1.0/24)              (10.0.2.0/24)
 ```
 
-Then, build ns-3 by running the following command:
+Cada interfaz de un contenedor LXC es un `veth` unido a un bridge del host (`br-<nodo>`), que a su vez contiene un `tap-<nodo>` al que se engancha NS-3 con `TapBridge` en modo `UseLocal`. NS-3 corre en **tiempo real** (`RealtimeSimulatorImpl`).
 
-```shell
-./ns3 build
+| Elemento | Detalle |
+|---|---|
+| Red de control / backhaul | GCS = AP, cada UAV = STA. Wi-Fi 7 (802.11be), opcionalmente con MLO (3 enlaces) |
+| Redes de acceso | Cada UAV = AP, SSID `UAV<i>-Access`. Wi-Fi 7, un solo enlace |
+| Reparto STA → UAV | Round-robin: la STA `i` se asocia al UAV `((i-1) mod N) + 1` |
+| Enrutamiento | Rutas estáticas + ARP estático inyectado por el script de despliegue |
+| Sincronización con NS-3 | Ficheros compartidos `nodes_coords.txt` y `topology.txt` (ver §6) |
+
+## 2. Requisitos
+
+**Host (Linux, ejecución como root):**
+`lxc`, `bridge-utils` (`brctl`), `tunctl` (uml-utilities), `iproute2`, `iptables`, `firewalld` (`firewall-cmd`) y **cgroup v2** (los límites de las STA usan `lxc.cgroup2.*`).
+
+**NS-3 3.46.1** con:
+- El `.cc` de la simulación en `scratch/fanet_simulation_infra_dev.cc`.
+- El parche en `StaWifiMac`: `void SetNewAssociation (Mac48Address bssid, Ssid ssid)` (handover forzado, declarado en `sta-wifi-mac.h` e implementado en `sta-wifi-mac.cc`).
+
+**Imágenes LXC base** (se clonan en cada despliegue):
+
+| Imagen | Debe incluir |
+|---|---|
+| `gcs_base` | Broker MQTT (`mosquitto`) escuchando en el puerto 1883. **El script no lo arranca**: configúralo como servicio de la imagen. Opcional: `mosquitto-clients` para publicar a mano |
+| `uav_base` | `python3`, `paho-mqtt`, `pymavlink`, ArduPilot compilado en `ARDUPILOT_DIR` (por defecto `/home/uavsim/ardupilot`) y el entorno virtual `/home/uavsim/venv-ardupilot` |
+| `sta_base` | `python3` y `paho-mqtt` |
+
+## 3. Estructura esperada
+
+El script de despliegue usa rutas relativas: **ejecútalo desde la raíz de NS-3** (donde está `./ns3`).
+
+```
+ns-3.46.1/
+├── ns3
+├── start_network_infra.sh
+├── stop_network.sh
+├── lxc_scripts/
+│   ├── uav_sdn_agent.py
+│   └── sta_sdn_agent.py
+└── scratch/
+    └── fanet_simulation_infra_dev.cc
 ```
 
-By default, the build artifacts will be stored in the `build/` directory.
+## 4. Uso
 
-### Supported Platforms
+### Arrancar
 
-The current codebase is expected to build and run on the
-set of platforms listed in the [release notes](RELEASE_NOTES.md)
-file.
-
-Other platforms may or may not work: we welcome patches to
-improve the portability of the code to these other platforms.
-
-## Testing ns-3
-
-ns-3 contains test suites to validate the models and detect regressions.
-To run the test suite, run the following command on the ns-3 main directory:
-
-```shell
-./test.py
+```bash
+sudo ./start_network_infra.sh <N_UAVS> <M_STAS> [CONTROL_MLO]
 ```
 
-More information about ns-3 tests is available in the
-[test framework](doc/manual/source/test-framework.rst) section of the manual.
+| Parámetro | Descripción |
+|---|---|
+| `N_UAVS` | Número de UAVs (entero ≥ 1) |
+| `M_STAS` | Número de STAs (entero ≥ 0) |
+| `CONTROL_MLO` | `1` = backhaul GCS↔UAV con Wi-Fi 7 Multi-Link (3 enlaces); `0` = un enlace (por defecto) |
 
-## Running ns-3
+Ejemplos:
 
-On recent Linux systems, once you have built ns-3 (with examples
-enabled), it should be easy to run the sample programs with the
-following command, such as:
-
-```shell
-./ns3 run simple-global-routing
+```bash
+sudo ./start_network_infra.sh 2 2        # 2 UAVs, 2 STAs, backhaul de un enlace
+sudo ./start_network_infra.sh 3 5 1      # 3 UAVs, 5 STAs, backhaul MLO
 ```
 
-That program should generate a `simple-global-routing.tr` text
-trace file and a set of `simple-global-routing-xx-xx.pcap` binary
-PCAP trace files, which can be read by `tcpdump -n -tt -r filename.pcap`.
-The program source can be found in the `examples/routing` directory.
+El script, por este orden:
+1. Crea `/opt/fanet_shared` (carpeta compartida con los contenedores, montada en `/mnt/shared`) y copia ahí los agentes.
+2. Por cada nodo: crea el `tap`/bridge del host, clona la imagen base, escribe la configuración LXC (IPs, MACs, límites) y arranca el contenedor.
+3. Inyecta las tablas ARP estáticas y las rutas.
+4. Arranca en cada UAV **ArduPilot SITL** (`sim_vehicle.py`) y `uav_sdn_agent.py`; en cada STA, `sta_sdn_agent.py`.
+5. Lanza NS-3 (`./ns3 run ... --mode=UseLocal --controlMlo=<true|false> --numUAVs=N --numSTAs=M`) **como el usuario que invocó `sudo`**, porque `./ns3` se niega a ejecutarse como root. Puede pedirte la contraseña de sudo. Si el script no detecta ese usuario, imprime el comando para lanzarlo a mano.
 
-## Running ns-3 from Python
+La simulación se detiene sola a los 3600 s simulados (en tiempo real).
 
-If you do not plan to modify ns-3 upstream modules, you can get
-a pre-built version of the ns-3 python bindings. It is recommended
-to create a python virtual environment to isolate different application
-packages from system-wide packages (installable via the OS package managers).
+### Parar y limpiar
 
-```shell
-python3 -m venv ns3env
-source ./ns3env/bin/activate
-pip install ns3
+```bash
+sudo ./stop_network.sh
 ```
 
-If you do not have `pip`, check their documents
-on [how to install it](https://pip.pypa.io/en/stable/installation/).
+Detecta todos los contenedores que coincidan con `(gcs|uav|sta)[0-9]+`, los destruye y elimina sus bridges, taps y reglas de firewall. **También borra `/opt/fanet_shared`**, así que copia antes los logs que quieras conservar. Ejecútalo siempre antes de relanzar, también tras un fallo de la simulación.
 
-After installing the `ns3` package, you can then create your simulation python script.
-Below is a trivial demo script to get you started.
+## 5. Direccionamiento
 
-```python
-from ns import ns
+### IPs
 
-ns.LogComponentEnable("Simulator", ns.LOG_LEVEL_ALL)
+| Nodo | Interfaz | IP |
+|---|---|---|
+| `gcs1` | `eth0` | `10.0.0.1/24` |
+| `uav<i>` | `eth0` (backhaul) | `10.0.0.<i+1>/24` |
+| `uav<i>` | `eth1` (acceso, AP) | `10.0.<i>.1/24` |
+| `sta<j>` | `eth0` | `10.0.<uav>.<20+j>/24`, con `uav = ((j-1) mod N) + 1` |
 
-ns.Simulator.Stop(ns.Seconds(10))
-ns.Simulator.Run()
-ns.Simulator.Destroy()
+Rutas: el GCS y cada UAV conocen las subredes de acceso de los demás UAVs (vía su IP de backhaul); cada STA tiene como gateway por defecto la `10.0.<uav>.1` de su UAV. Los UAV tienen `ip_forward` activado.
+
+### MACs
+
+Los contenedores llevan **la misma MAC que NS-3 asigna al dispositivo**. NS-3 las reparte de forma secuencial en el orden de creación, y `get_ns3_mac()` del script reproduce ese orden. Con `K = 1` (sin MLO) o `K = 4` (con MLO, 1 MLD + 3 enlaces por dispositivo de control):
+
+| Dispositivo | Última parte de la MAC (`00:00:00:00:00:XX`) |
+|---|---|
+| GCS | `1` |
+| UAV `i`, backhaul | `1 + K·i` |
+| UAV `i`, AP de acceso | `K·(N+1) + i` |
+| STA `j` | `K·(N+1) + N + j` |
+
+Ejemplo con N=2, M=2:
+
+| | gcs1 | uav1 ctrl | uav2 ctrl | uav1 acc | uav2 acc | sta1 | sta2 |
+|---|---|---|---|---|---|---|---|
+| Sin MLO | 01 | 02 | 03 | 04 | 05 | 06 | 07 |
+| Con MLO | 01 | 05 | 09 | 0d | 0e | 0f | 10 |
+
+> **Importante:** el argumento `CONTROL_MLO` del script y el flag `--controlMlo` de NS-3 deben ir siempre juntos. El script ya se encarga de pasarlos coherentes; si lanzas NS-3 a mano, usa el mismo valor.
+
+## 6. Interacción con la simulación
+
+El **GCS** (broker MQTT, `10.0.0.1:1883`) gestiona la red publicando mensajes JSON.
+
+### Mover un UAV (`goto`)
+
+```bash
+mosquitto_pub -h 10.0.0.1 -t fanet/sdn/goto/uav/1 \
+  -m '{"cmd": "goto", "x": 10.0, "y": 5.0, "z": 15.0}'
 ```
 
-The simulation will take a while to start, while the bindings are loaded.
-The script above will print the logging messages for the called commands.
+`x, y, z` en metros en el frame local de SITL (el origen es el *home* del vehículo; `z` positiva hacia arriba). El agente pone el autopiloto en `GUIDED` y envía `SET_POSITION_TARGET_LOCAL_NED`.
 
-Use `help(ns)` to check the prototypes for all functions defined in the
-ns3 namespace. To get more useful results, query specific classes of
-interest and their functions e.g., `help(ns.Simulator)`.
+### Reasociar una STA con otro UAV (handover)
 
-Smart pointers `Ptr<>` can be differentiated from objects by checking if
-`__deref__` is listed in `dir(variable)`. To dereference the pointer,
-use `variable.__deref__()`.
-
-Most ns-3 simulations are written in C++ and the documentation is
-oriented towards C++ users. The ns-3 tutorial programs (`first.cc`,
-`second.cc`, etc.) have Python equivalents, if you are looking for
-some initial guidance on how to use the Python API. The Python
-API may not be as full-featured as the C++ API, and an API guide
-for what C++ APIs are supported or not from Python do not currently exist.
-The project is looking for additional Python maintainers to improve
-the support for future Python users.
-
-## ns-3 Documentation
-
-Once you have verified that your build of ns-3 works by running
-the `simple-global-routing` example as outlined in the [running ns-3](#running-ns-3)
-section, it is quite likely that you will want to get started on reading
-some ns-3 documentation.
-
-All of that documentation should always be available from
-the ns-3 website: <https://www.nsnam.org/documentation/>.
-
-This documentation includes:
-
-* a tutorial
-* a reference manual
-* models in the ns-3 model library
-* a wiki for user-contributed tips: <https://www.nsnam.org/wiki/>
-* API documentation generated using doxygen: this is
-  a reference manual, most likely not very well suited
-  as introductory text:
-  <https://www.nsnam.org/doxygen/index.html>
-
-## Working with the Development Version of ns-3
-
-If you want to download and use the development version of ns-3, you
-need to use the tool `git`. A quick and dirty cheat sheet is included
-in the manual, but reading through the Git
-tutorials found in the Internet is usually a good idea if you are not
-familiar with it.
-
-If you have successfully installed Git, you can get
-a copy of the development version with the following command:
-
-```shell
-git clone https://gitlab.com/nsnam/ns-3-dev.git
+```bash
+mosquitto_pub -h 10.0.0.1 -t fanet/sdn/handover/sta/1 -m '{"target_uav_id": 2}'
 ```
 
-However, we recommend to follow the GitLab guidelines for starters,
-that includes creating a GitLab account, forking the ns-3-dev project
-under the new account's name, and then cloning the forked repository.
-You can find more information in the [manual](https://www.nsnam.org/docs/manual/html/working-with-git.html).
+Esto reasocia la `sta1` con el `uav2`. El agente de la STA:
+1. Escribe `HANDOVER,1,2` en `topology.txt`; el watchdog de NS-3 (cada 100 ms) llama a `SetNewAssociation` con el BSSID y el SSID del AP de destino.
+2. Cambia la IP de la STA a `10.0.2.<sta_id+1>/24` y su gateway por defecto a `10.0.2.1`.
 
-## Contributing to ns-3
+Tras el cambio, la conexión MQTT de esa STA se corta unos segundos y se reconecta sola. En la salida de NS-3 deben verse `[SDN] Procesando Handover: STA=1, UAV=2` y `[SDN] SSID destino: UAV2-Access`.
 
-The process of contributing to the ns-3 project varies with
-the people involved, the amount of time they can invest
-and the type of model they want to work on, but the current
-process that the project tries to follow is described in the
-[contributing code](https://www.nsnam.org/developers/contributing-code/)
-website and in the [CONTRIBUTING.md](CONTRIBUTING.md) file.
+### Ficheros compartidos (`/opt/fanet_shared` en el host, `/mnt/shared` en los contenedores)
 
-## Reporting Issues
+| Fichero | Quién escribe | Quién lee | Contenido |
+|---|---|---|---|
+| `nodes_coords.txt` | Agentes de los UAV (telemetría, 10 Hz, como máximo 1 escritura/100 ms) | Watchdog de NS-3 | Líneas `TIPO,ID,X,Y,Z` |
+| `topology.txt` | Agentes de las STA | Watchdog de NS-3 | Líneas `HANDOVER,ID_STA,ID_UAV` |
 
-If you would like to report an issue, you can open a new issue in the
-[GitLab issue tracker](https://gitlab.com/nsnam/ns-3-dev/-/issues).
-Before creating a new issue, please check if the problem that you are facing
-was already reported and contribute to the discussion, if necessary.
+El agente del UAV pide `LOCAL_POSITION_NED` al autopiloto y actualiza solo su propia línea con un bloqueo (`flock`), para que varios contenedores escriban a la vez sin pisarse.
 
-## Asking Questions
+## 7. Wi-Fi 7 y MLO
 
-ns-3 has an official [ns-3-users message board](https://groups.google.com/g/ns-3-users)
-where the community asks questions and share helpful advice.
-Additionally, ns-3 has the [ns-3 Zulip chat](https://ns-3.zulipchat.com/), used to discuss
-development issues and questions among maintainers and the community.
+La simulación usa 802.11be en todas las redes (requiere NS-3 ≥ 3.40). Opciones del `.cc`:
 
-Please use the above resources to ask questions about ns-3, rather than creating issues.
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `--mode` | `UseBridge` | Modo del `TapBridge`. **El script usa `UseLocal`** |
+| `--numUAVs`, `--numSTAs` | 2, 2 | Nodos de cada tipo |
+| `--controlMlo` | `false` | MLO en el backhaul: 3 enlaces con `SpectrumWifiPhyHelper` (2,4 GHz/20 MHz, 5 GHz/80 MHz, 6 GHz/160 MHz) |
+| `--printMacs` | `true` | Al arrancar, imprime las MACs de cada dispositivo (MLD y de cada enlace) |
 
-## ns-3 App Store
+### Cómo comprobar que se usa Wi-Fi 7 / MLO
 
-The official [ns-3 App Store](https://apps.nsnam.org/) is a centralized directory
-listing third-party modules for ns-3 available on the Internet.
+1. En la salida de NS-3, las líneas `[MAC] ...` deben mostrar `enlaces=3` en los dispositivos de control si hay MLO.
+2. En las capturas `.pcap` (Wireshark), los beacons y las asociaciones deben llevar EHT Capabilities (`wlan.ext_tag.number == 108`), EHT Operation (`== 106`) y, con MLO, Multi-Link Element (`== 107`).
+3. Las tramas de datos van agregadas (A-MPDU): las capturas sin radiotap llevan un delimitador de 4 bytes delante de cada MPDU, y Wireshark puede no decodificarlas igual que un frame suelto.
 
-More information on how to submit an ns-3 module to the ns-3 App Store is available
-in the [ns-3 App Store documentation](https://www.nsnam.org/docs/contributing/html/external.html).
+### Capturas y logs
+
+| Fichero | Contenido |
+|---|---|
+| `captura-uav<i>-*.pcap`, `captura-sta<j>-*.pcap` | Redes de acceso. El nombre es `<prefijo>-<nodo>-<dispositivo>.pcap` |
+| `captura-ctrl-*.pcap` | Red de control, si se habilita `EnablePcap`. Con MLO se genera un fichero por enlace (sufijo `-0`, `-1`, `-2`) |
+| `/opt/fanet_shared/sitl_uav<i>.log` | Salida de ArduPilot SITL |
+| `/opt/fanet_shared/uav_sdn_agent_<i>.log` | Salida del agente de cada UAV |
+
+Las STA no generan log (su salida va a `/dev/null`).
+
+## 8. Recursos
+
+Las **STA** tienen límites de cgroup2 porque solo ejecutan un cliente MQTT: 96 MB de RAM (umbral blando de 64 MB), sin swap, 10 % de una CPU y 64 procesos. Se cambian con `STA_MEM_MAX`, `STA_MEM_HIGH`, `STA_CPU_QUOTA` y `STA_PIDS_MAX` al principio del script. **Los UAV no tienen límites** y cada instancia de ArduPilot SITL consume bastante más (decenas de MB de RAM y CPU apreciable), así que el número de UAVs es lo que más limita el tamaño de la simulación.
+
+Otras variables del script: `ARDUPILOT_DIR`, `SITL_HOME` (posición *home*), `SITL_SPEEDUP` y `SITL_BOOT_STAGGER` (pausa entre arranques de SITL).
+
+## 9. Problemas frecuentes
+
+| Síntoma | Causa y solución |
+|---|---|
+| `Refusing to run as root` al lanzar NS-3 | `./ns3` no debe ejecutarse como root. El script lo lanza con el usuario de `sudo`; si no lo detecta, lanza el comando que imprime, a mano, como usuario normal |
+| `NS_ASSERT failed ... address != m_wifiMac->GetAddress()` | Las MACs de los contenedores no coinciden con las de NS-3. Comprueba que `CONTROL_MLO` y `--controlMlo` coinciden, y compara con el volcado `[MAC]` |
+| Los agentes repiten «Broker no disponible» | Mosquitto no está escuchando en `10.0.0.1:1883` dentro de `gcs1` |
+| El agente del UAV se queda en «Conectando al autopiloto» | SITL no está enviando MAVLink: revisa `sitl_uav<i>.log` |
+| Se agota la RAM al subir el número de contenedores | Reduce `N_UAVS` o `SITL_SPEEDUP`; los límites de las STA ya están aplicados |
+| Tras un fallo quedan bridges o contenedores | Ejecuta `sudo ./stop_network.sh` antes de relanzar |
+
+## 10. Limitaciones conocidas
+
+- **Índices de movimiento desalineados.** El watchdog de NS-3 interpreta el ID de `nodes_coords.txt` empezando en 0, pero `uav_sdn_agent.py` escribe el número del UAV empezando en 1. Hay un desfase de uno entre la posición escrita y el nodo que se mueve en NS-3.
+- **`goto` no arma ni despega.** El agente no envía órdenes de armado ni de despegue: el dron debe estar ya volando en `GUIDED`.
+- **Canal de acceso compartido.** Todas las redes de acceso (todos los UAV↔STA) usan el mismo canal Yans, así que todos los AP y STA se oyen entre sí en la capa física.
+- **MLO solo en el backhaul.** Las redes de acceso siguen siendo de un solo enlace.
+- **Handover forzado ("hard").** `SetNewAssociation` fuerza el estado de asociación. Por ahora se ha usado con STA de un solo enlace.
+- **Esquema de IPs tras un handover.** La STA pasa a `10.0.<uav>.<sta_id+1>`, que no coincide con el esquema de despliegue inicial (`<20+sta_id>`). No hay conflictos, pero conviene saberlo.
+- **`Link ID real: 1`.** En algunas llamadas a `SetNewAssociation`, el identificador de enlace es 1 en vez de 0. Pendiente de investigar.

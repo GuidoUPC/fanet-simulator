@@ -154,8 +154,8 @@ class StaWifiMac : public WifiMac
      * [Custom SDN] Fuerza una nueva asociación inmediata con un BSSID específico.
      * \param bssid La dirección MAC del nuevo AP (UAV).
      */
-    void SetNewAssociation (Mac48Address bssid);
-    
+    void SetNewAssociation (Mac48Address bssid, Ssid ssid);
+
     /**
      * Struct to hold information regarding observed AP through
      * active/passive scanning

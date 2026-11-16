@@ -179,7 +179,7 @@ StaWifiMac::StaWifiMac()
 }
 
 void
-StaWifiMac::SetNewAssociation (Mac48Address bssid)
+StaWifiMac::SetNewAssociation (Mac48Address bssid, Ssid ssid)
 {
   NS_LOG_FUNCTION (this << bssid);
 
@@ -195,10 +195,13 @@ StaWifiMac::SetNewAssociation (Mac48Address bssid)
 
   if (!m_linkDown.IsNull ()) m_linkDown ();
 
+  for (const auto& [id, link] : GetLinks ())
+  std::cout << "  link en el mapa: " << +id << " nLinks=" << GetNLinks () << std::endl;
+  
   auto it = GetLinks().cbegin();
   uint8_t linkId = it->first;
   std::cout << "Link ID real: " << +linkId << std::endl;
-  SetSsid (Ssid ("UAV2-Access"));
+  SetSsid (ssid);
   std::cout << "Tras SetSsid, bssid set? " << GetLink(linkId).bssid.has_value() << std::endl;
   
   GetLink(linkId).bssid = bssid;   // en vez de SetBssid(bssid, linkId);

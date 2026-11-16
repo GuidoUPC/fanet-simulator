@@ -4,6 +4,9 @@
 #include "ns3/wifi-module.h"
 #include "ns3/tap-bridge-module.h"
 #include "ns3/sta-wifi-mac.h"
+#include "ns3/spectrum-module.h"      // MultiModelSpectrumChannel (necesario para MLO)
+#include "ns3/propagation-module.h"   // modelos de perdida/retardo del canal de espectro
+#include "ns3/frame-exchange-manager.h"
 #include <fstream>
 #include <string>
 #include <sstream>
@@ -77,9 +80,13 @@ void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
                     // Si el BSSID es diferente, disparamos la puerta trasera
                     if (currentBssid != targetBssid) {
                         std::cout << "[SDN] Forzando Hard Handover hacia MAC: " << targetBssid << std::endl;
+                        
+                        std::cout << "idSta: " << idSta << std::endl;
+                        std::cout << "idUav: " << idUav << std::endl;
 
                         // Funcion personalizada de handover forzado
-                        staMac->SetNewAssociation(targetBssid);
+                        Ssid targetSsid = targetUavDev->GetMac()->GetSsid();
+                        staMac->SetNewAssociation (targetBssid, targetSsid);
                     }
                     std::cout << "Current BSSID after: " << staMac->GetBssid(0) << std::endl;
                 }
@@ -98,11 +105,15 @@ int main (int argc, char *argv[])
   std::string mode = "UseBridge";
   uint32_t numUAVs = 2;
   uint32_t numSTAs = 2;
+  bool controlMlo = false;   // fase 1 de MLO: solo la red de control (backhaul)
+  bool printMacs = true;
 
   CommandLine cmd;
   cmd.AddValue ("mode", "Mode setting of TapBridge", mode);
   cmd.AddValue ("numUAVs", "Number of UAVs in the FANET", numUAVs);
   cmd.AddValue ("numSTAs", "Number of ground stations (STAs) in the FANET", numSTAs);
+  cmd.AddValue ("controlMlo", "Usar Wi-Fi 7 Multi-Link (3 enlaces: 2.4/5/6 GHz) en la red de control GCS-UAV", controlMlo);
+  cmd.AddValue ("printMacs", "Imprimir direcciones MAC (dispositivo/MLD y por enlace) de todos los dispositivos", printMacs);
   cmd.Parse (argc, argv);
 
   NS_ASSERT_MSG (numUAVs >= 1, "Se requiere al menos 1 UAV (numUAVs >= 1)");
@@ -142,21 +153,47 @@ int main (int argc, char *argv[])
   // ==========================================
   // 3. CAPA FISICA Y CANALES
   // ==========================================
-  YansWifiChannelHelper channelControl = YansWifiChannelHelper::Default ();
   YansWifiChannelHelper channelAccess = YansWifiChannelHelper::Default ();
 
-  YansWifiPhyHelper phyControl;
-  phyControl.SetChannel (channelControl.Create ());
+  // --- Red de control (backhaul GCS <-> UAV) ---
+  // Sin MLO: PHY Yans de un solo enlace (como antes).
+  // Con MLO (--controlMlo=true): PHY de espectro con 3 enlaces por dispositivo.
+  YansWifiChannelHelper channelControl = YansWifiChannelHelper::Default ();
+  YansWifiPhyHelper phyControlYans;
+  phyControlYans.SetChannel (channelControl.Create ());
 
+  SpectrumWifiPhyHelper phyControlMlo (3);
+  {
+    // A diferencia de YansWifiChannelHelper::Default(), el canal de espectro
+    // NO trae modelos de perdida/retardo: hay que anadirlos o la distancia
+    // entre nodos no tendria ningun efecto.
+    Ptr<MultiModelSpectrumChannel> spectrumChannel = CreateObject<MultiModelSpectrumChannel> ();
+    spectrumChannel->AddPropagationLossModel (CreateObject<LogDistancePropagationLossModel> ());
+    spectrumChannel->SetPropagationDelayModel (CreateObject<ConstantSpeedPropagationDelayModel> ());
+    phyControlMlo.SetChannel (spectrumChannel);
+    phyControlMlo.Set (0, "ChannelSettings", StringValue ("{0, 20, BAND_2_4GHZ, 0}"));
+    phyControlMlo.Set (1, "ChannelSettings", StringValue ("{0, 80, BAND_5GHZ, 0}"));
+    phyControlMlo.Set (2, "ChannelSettings", StringValue ("{0, 160, BAND_6GHZ, 0}"));
+  }
+  const WifiPhyHelper& phyControl = controlMlo ? static_cast<const WifiPhyHelper&> (phyControlMlo)
+                                               : static_cast<const WifiPhyHelper&> (phyControlYans);
+
+                                               // justo despues de crear phyControlMlo
+  phyControlMlo.SetPcapCaptureType (WifiPhyHelper::PcapCaptureType::PCAP_PER_LINK);
+
+
+  // --- Redes de acceso (UAV <-> STA): siguen siendo de un solo enlace ---
   YansWifiPhyHelper phyAccess;
   phyAccess.SetChannel (channelAccess.Create ());
 
   WifiHelper wifi;
   // Wi-Fi 7 (IEEE 802.11be / EHT). Requiere ns-3 >= 3.40.
-  // Se mantiene un unico enlace (sin MLO): cada nodo sigue teniendo 1 PHY por
-  // dispositivo, asi que el orden/numero de MACs automaticas de NS-3 no cambia
-  // y start_network*.sh sigue calculando las mismas direcciones.
+  // Por defecto (controlMlo=false) cada dispositivo tiene 1 enlace, asi que el
+  // orden/numero de MACs automaticas de NS-3 no cambia. Con --controlMlo=true
+  // los dispositivos de la red de control pasan a tener 3 enlaces (MLO) y
+  // cambia como se asignan las MACs: ver el volcado de --printMacs.
   wifi.SetStandard (WIFI_STANDARD_80211be);
+
   // ==========================================
   // 4. RED 1: ENLACE DE CONTROL / BACKHAUL (GCS = AP, cada UAV = STA)
   //
@@ -217,6 +254,37 @@ int main (int argc, char *argv[])
     phyAccess.EnablePcap ("captura-sta" + std::to_string (i + 1), staAccessDevices.Get (i));
   }
 
+    // despues de los wifi.Install de la red de control
+  if (controlMlo) {
+    phyControlMlo.EnablePcap ("captura-ctrl-gcs", gcsDevice.Get (0));
+    phyControlMlo.EnablePcap ("captura-ctrl-uav1", uavControlDevices.Get (0));
+  }
+
+  // ==========================================
+  // DIAGNOSTICO: direcciones MAC (dispositivo/MLD y una por enlace)
+  // Sirve para ajustar get_ns3_mac() de start_network_infra.sh cuando se usa MLO.
+  // ==========================================
+  if (printMacs) {
+    auto dumpMacs = [] (const std::string& name, Ptr<NetDevice> nd) {
+      Ptr<WifiNetDevice> dev = DynamicCast<WifiNetDevice> (nd);
+      Ptr<WifiMac> mac = dev->GetMac ();
+      std::cout << "[MAC] " << name << " | dispositivo/MLD=" << dev->GetAddress ()
+                << " | enlaces=" << +mac->GetNLinks ();
+      for (uint8_t l = 0; l < mac->GetNLinks (); ++l) {
+        std::cout << " | link" << +l << "=" << mac->GetFrameExchangeManager (l)->GetAddress ();
+      }
+      std::cout << std::endl;
+    };
+    dumpMacs ("GCS1", gcsDevice.Get (0));
+    for (uint32_t i = 0; i < numUAVs; ++i) {
+      dumpMacs ("UAV" + std::to_string (i + 1) + "-ctrl", uavControlDevices.Get (i));
+      dumpMacs ("UAV" + std::to_string (i + 1) + "-acc ", uavAccessDevices.Get (i));
+    }
+    for (uint32_t i = 0; i < numSTAs; ++i) {
+      dumpMacs ("STA" + std::to_string (i + 1) + "     ", staAccessDevices.Get (i));
+    }
+  }
+
   // ==========================================
   // 6. INTEGRACION CON TAP-BRIDGE (LXC)
   // ==========================================
@@ -244,7 +312,7 @@ int main (int argc, char *argv[])
     tapBridge.SetAttribute ("DeviceName", StringValue (tapSta.str ()));
     tapBridge.Install (staNodes.Get (i), staAccessDevices.Get (i));
   }
-  
+
   // ==========================================
   // 7. LIMPIANDO DEL ENTORNO
   // ==========================================
@@ -255,22 +323,6 @@ int main (int argc, char *argv[])
   std::ofstream outTop ("/opt/fanet_shared/topology.txt", std::ofstream::trunc);
   outTop << "# HANDOVER,ID_STA,ID_UAV\n";
   outTop.close();
-
-  auto describe = [](const char* name, uint32_t id, Ptr<NetDevice> nd) {
-  Ptr<WifiNetDevice> d = DynamicCast<WifiNetDevice>(nd);
-  Ptr<WifiPhy> phy = d->GetPhy();
-  std::cout << name << id
-              << " | EHT=" << (d->GetEhtConfiguration() ? "si" : "NO")
-              << " | 80211be=" << (phy->GetStandard() == WIFI_STANDARD_80211be ? "si" : "NO")
-              << " | canal=" << (uint32_t) phy->GetChannelNumber()
-              << " | ancho=" << phy->GetChannelWidth() << " MHz" << std::endl;
-  };
-  describe("GCS", 1, gcsDevice.Get(0));
-  for (uint32_t i = 0; i < numUAVs; ++i) {
-    describe("UAV-ctrl", i + 1, uavControlDevices.Get(i));
-    describe("UAV-acc", i + 1, uavAccessDevices.Get(i));
-  }
-  for (uint32_t i = 0; i < numSTAs; ++i) describe("STA", i + 1, staAccessDevices.Get(i));
 
   // Iniciar el Watchdog a los 1.0 segundos de simulacion
   Simulator::Schedule (Seconds (1.0), &SincronizarSimulador, &uavNodes, &staNodes, &staAccessDevices, &uavAccessDevices);

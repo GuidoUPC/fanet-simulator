@@ -17,14 +17,16 @@ fi
 
 # --- ARGUMENTOS ---
 if [ $# -lt 2 ]; then
-  echo "Uso: sudo ./start_network.sh <N_UAVS> <M_STAS>"
-  echo "  N_UAVS : numero de UAVs a desplegar (entero >= 1)"
-  echo "  M_STAS : numero de STAs a desplegar (entero >= 0)"
+  echo "Uso: sudo ./start_network.sh <N_UAVS> <M_STAS> [CONTROL_MLO]"
+  echo "  N_UAVS      : numero de UAVs a desplegar (entero >= 1)"
+  echo "  M_STAS      : numero de STAs a desplegar (entero >= 0)"
+  echo "  CONTROL_MLO : 1 = red de control GCS<->UAV con Wi-Fi 7 Multi-Link (3 enlaces), 0 = un enlace (por defecto 0)"
   exit 1
 fi
 
 N_UAVS=$1
 M_STAS=$2
+CONTROL_MLO=${3:-0}
 
 if ! [[ "$N_UAVS" =~ ^[0-9]+$ ]] || [ "$N_UAVS" -lt 1 ]; then
   echo "❌ N_UAVS debe ser un entero >= 1"
@@ -33,6 +35,22 @@ fi
 if ! [[ "$M_STAS" =~ ^[0-9]+$ ]]; then
   echo "❌ M_STAS debe ser un entero >= 0"
   exit 1
+fi
+if [ "$CONTROL_MLO" != "0" ] && [ "$CONTROL_MLO" != "1" ]; then
+  echo "❌ CONTROL_MLO debe ser 0 o 1"
+  exit 1
+fi
+
+# Direcciones MAC que consume cada dispositivo de la red de control en NS-3:
+#   sin MLO: 1 (la del dispositivo)
+#   con MLO (3 enlaces): 4 (1 de MLD + 1 por cada enlace). La del MLD es la
+#   PRIMERA de cada bloque de 4 (verificado con el volcado --printMacs).
+if [ "$CONTROL_MLO" = "1" ]; then
+  CTRL_BLOCK=4
+  NS3_MLO_FLAG="--controlMlo=true"
+else
+  CTRL_BLOCK=1
+  NS3_MLO_FLAG="--controlMlo=false"
 fi
 
 # --- RUTA DEL PROYECTO NS-3 (AJUSTA ESTO A TU ENTORNO) ---
@@ -68,11 +86,13 @@ get_assigned_uav() {
     echo $(( (sta_id - 1) % N_UAVS + 1 ))
 }
 
-# Funcion para calcular la MAC segun el orden EXACTO de Install() en NS-3:
-#   1) AP de control del GCS                  -> 1 dispositivo   (MAC 1)
-#   2) STA de control de cada UAV (uav1..uavN) -> N dispositivos (MAC 2..N+1)
-#   3) AP de acceso de cada UAV   (uav1..uavN) -> N dispositivos (MAC N+2..2N+1)
-#   4) STA de acceso de cada STA  (sta1..staM) -> M dispositivos (MAC 2N+2..2N+M+1)
+# Funcion para calcular la MAC segun el orden EXACTO de Install() en NS-3.
+# Cada dispositivo de la red de control consume CTRL_BLOCK direcciones (1 sin MLO, 4 con MLO);
+# los dispositivos de acceso son de un solo enlace (1 direccion cada uno):
+#   1) AP de control del GCS                   -> MAC 1 (MLD)
+#   2) STA de control de cada UAV (uav1..uavN)  -> MAC 1 + CTRL_BLOCK*id
+#   3) AP de acceso de cada UAV   (uav1..uavN)  -> MAC CTRL_BLOCK*(N+1) + id
+#   4) STA de acceso de cada STA  (sta1..staM)  -> MAC CTRL_BLOCK*(N+1) + N + id
 # $1: nombre del nodo, $2: tipo ("ctrl" para eth0 de gcs/uav, "acc" para eth1 de uav / eth0 de sta)
 get_ns3_mac() {
     local node=$1
@@ -85,14 +105,14 @@ get_ns3_mac() {
         mac_int=1  # GCS es el primero en Install()
     elif [[ "$node" == uav* ]]; then
         if [ "$type" == "ctrl" ]; then
-            mac_int=$((1 + id))                # Bloque control UAVs
+            mac_int=$((1 + CTRL_BLOCK * id))                    # Bloque control UAVs
         else
-            mac_int=$((1 + N_UAVS + id))        # Bloque APs de acceso (todos los UAV primero)
+            mac_int=$((CTRL_BLOCK * (N_UAVS + 1) + id))          # Bloque APs de acceso
         fi
     elif [[ "$node" == sta* ]]; then
-        mac_int=$((1 + 2 * N_UAVS + id))        # Bloque STAs de acceso (despues de todos los AP)
+        mac_int=$((CTRL_BLOCK * (N_UAVS + 1) + N_UAVS + id))    # Bloque STAs de acceso
     fi
-    printf "00:00:00:00:00:%02x" $mac_int
+    printf "00:00:00:00:%02x:%02x" $((mac_int >> 8)) $((mac_int & 255))
 }
 
 echo "🚀 Iniciando despliegue de la red FANET (Dual-Link enrutado): $N_UAVS UAV(s), $M_STAS STA(s)..."
@@ -428,9 +448,9 @@ NS3_USER="${SUDO_USER:-}"
 if [ -z "$NS3_USER" ] || [ "$NS3_USER" == "root" ]; then
     echo "⚠️  No se pudo determinar un usuario no-root (SUDO_USER vacio o root)."
     echo "    Ejecuta manualmente, como tu usuario normal (NO root):"
-    echo "      cd \"$NS3_DIR\" && ./ns3 run \"$NS3_SCRIPT --numUAVs=$N_UAVS --numSTAs=$M_STAS\""
+    echo "      cd \"$NS3_DIR\" && ./ns3 run \"$NS3_SCRIPT --mode=UseLocal $NS3_MLO_FLAG --numUAVs=$N_UAVS --numSTAs=$M_STAS\""
     exit 0
 fi
  
 echo "    Ejecutando como usuario '$NS3_USER' (--enable-sudo puede pedir su contraseña)..."
-sudo -u "$NS3_USER" -H bash -c "cd '$NS3_DIR' && ./ns3 run '$NS3_SCRIPT --mode=UseLocal --numUAVs=$N_UAVS --numSTAs=$M_STAS'"
+sudo -u "$NS3_USER" -H bash -c "cd '$NS3_DIR' && ./ns3 run '$NS3_SCRIPT --mode=UseLocal $NS3_MLO_FLAG --numUAVs=$N_UAVS --numSTAs=$M_STAS'"
