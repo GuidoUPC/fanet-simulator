@@ -11,10 +11,49 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <algorithm>
+#include <cstdlib>
 
 using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE ("FanetDualLink");
+
+#include <chrono>
+#include <filesystem>
+
+
+static std::chrono::steady_clock::time_point g_wall0;
+static std::ofstream g_lagCsv;   // registro del LAG: segundo de simulacion, retraso
+void LagProbe () {
+  double sim = Simulator::Now ().GetSeconds ();
+  double wall = std::chrono::duration<double> (std::chrono::steady_clock::now () - g_wall0).count ();
+  double lag = wall - sim;
+  std::cout << "[LAG] sim=" << sim << "s wall=" << wall
+            << "s retraso=" << lag << "s" << std::endl;
+  if (g_lagCsv.is_open ()) {
+    // flush en cada linea: la simulacion suele terminarse con Ctrl+C / kill,
+    // y asi no se pierde nada de lo registrado
+    g_lagCsv << sim << "," << lag << std::endl;
+  }
+  Simulator::Schedule (Seconds (1.0), &LagProbe);
+}
+// ==========================================
+// CANALES DE LA RED DE ACCESO
+// Cada UAV usa un canal de 80 MHz distinto en 5 GHz (los 6 no solapados).
+// Ventajas: (1) los BSS de distintos UAVs no compiten por el medio y
+// (2) YansWifiChannel::Send descarta los PHY de otro canal ANTES de calcular
+// propagacion y programar eventos, lo que ahorra mucha CPU (sin esto el coste
+// crece con (UAVs+STAs)^2). Con mas de 6 UAVs los canales se reutilizan.
+// ==========================================
+static const uint8_t kAccessChannels80MHz[] = {42, 58, 106, 122, 138, 155};
+static bool g_accessSameChannel = false;   // --accessSameChannel=true: comportamiento antiguo
+
+// uavIndex es 0-indexado (UAV1 -> 0)
+std::string AccessChannelSettings (uint32_t uavIndex) {
+    const uint32_t n = sizeof (kAccessChannels80MHz) / sizeof (kAccessChannels80MHz[0]);
+    uint8_t ch = g_accessSameChannel ? kAccessChannels80MHz[0] : kAccessChannels80MHz[uavIndex % n];
+    return "{" + std::to_string (ch) + ", 80, BAND_5GHZ, 0}";
+}
 
 // ==========================================
 // WATCHDOG: SINCRONIZACION CON PYTHON (V2 - Archivos Separados)
@@ -86,7 +125,17 @@ void SincronizarSimulador (NodeContainer* uavs, NodeContainer* stas,
 
                         // Funcion personalizada de handover forzado
                         Ssid targetSsid = targetUavDev->GetMac()->GetSsid();
+                        // ORDEN IMPORTANTE: primero SetNewAssociation (deja la STA en
+                        // WAIT_ASSOC_RESP) y despues el cambio de canal en el mismo evento.
+                        // Si se cambiara de canal estando ASSOCIATED, StaWifiMac llamaria a
+                        // Disassociated() y lanzaria un escaneo que pisaria el handover.
+                        // La Association Request queda en cola y sale tras el cambio de
+                        // canal (ChannelSwitchDelay = 250 us); si se perdiera, el
+                        // AssocRequestTimeout la reenvia.
                         staMac->SetNewAssociation (targetBssid, targetSsid);
+                        std::string newChannel = AccessChannelSettings (idUav - 1);
+                        std::cout << "[SDN] Cambiando canal de STA" << idSta << " a " << newChannel << std::endl;
+                        staDev->GetPhy ()->SetAttribute ("ChannelSettings", StringValue (newChannel));
                     }
                     std::cout << "Current BSSID after: " << staMac->GetBssid(0) << std::endl;
                 }
@@ -107,14 +156,98 @@ int main (int argc, char *argv[])
   uint32_t numSTAs = 2;
   bool controlMlo = false;   // fase 1 de MLO: solo la red de control (backhaul)
   bool printMacs = true;
+  bool lagCsv = true;                    // guardar el registro del LAG en CSV
+  std::string lagDir = "lag_logs";       // carpeta del CSV (relativa al directorio de ns-3)
+  bool pcap = false;                // las capturas PCAP cuestan mucha CPU en tiempo real
+  bool accessSameChannel = false;   // true = todas las redes de acceso en el mismo canal
+  // Numero de enlaces MLO de la red de control (1, 2 o 3) y bandas que usan.
+  // Si --ctrlBands no se da, se usan las primeras ctrlLinks bandas de 2.4,5,6.
+  uint32_t ctrlLinks = 3;
+  std::string ctrlBands = "";
+  // Anchos (MHz) de los enlaces MLO de control, uno por banda y en el mismo
+  // orden que --ctrlBands. Si no se da, 2.4 GHz=20, 5 GHz=80, 6 GHz=160.
+  // El coste de CPU de SpectrumWifiPhy crece con el ancho: 20/80/160 no llega a
+  // tiempo real ni a 20 Mbit/s; con 20,20,20 se mantiene en tiempo real hasta ~50 Mbit/s.
+  std::string ctrlWidths = "";
 
   CommandLine cmd;
   cmd.AddValue ("mode", "Mode setting of TapBridge", mode);
   cmd.AddValue ("numUAVs", "Number of UAVs in the FANET", numUAVs);
   cmd.AddValue ("numSTAs", "Number of ground stations (STAs) in the FANET", numSTAs);
-  cmd.AddValue ("controlMlo", "Usar Wi-Fi 7 Multi-Link (3 enlaces: 2.4/5/6 GHz) en la red de control GCS-UAV", controlMlo);
+  cmd.AddValue ("controlMlo", "Usar Wi-Fi 7 Multi-Link (1-3 enlaces en 2.4/5/6 GHz) en la red de control GCS-UAV", controlMlo);
+  cmd.AddValue ("ctrlLinks", "Numero de enlaces MLO de la red de control (1, 2 o 3)", ctrlLinks);
+  cmd.AddValue ("ctrlBands", "Bandas de los enlaces MLO de control, separadas por comas (2.4, 5, 6; p.ej. 5,6). "
+                "Por defecto las primeras ctrlLinks de 2.4,5,6", ctrlBands);
+  cmd.AddValue ("pcap", "Activar capturas PCAP (penaliza mucho el rendimiento en tiempo real)", pcap);
+  cmd.AddValue ("ctrlWidths", "Anchos MHz de los enlaces MLO de control, uno por banda de ctrlBands (p.ej. 20,20,20)", ctrlWidths);
+  cmd.AddValue ("accessSameChannel", "Todas las redes de acceso en el mismo canal (comportamiento antiguo, mas CPU)", accessSameChannel);
+  cmd.AddValue ("lagCsv", "Guardar el registro del LAG (segundo de simulacion, retraso) en un CSV", lagCsv);
+  cmd.AddValue ("lagDir", "Carpeta donde se guarda el CSV del LAG", lagDir);
   cmd.AddValue ("printMacs", "Imprimir direcciones MAC (dispositivo/MLD y por enlace) de todos los dispositivos", printMacs);
   cmd.Parse (argc, argv);
+  g_accessSameChannel = accessSameChannel;
+
+  // --- Configuracion de los enlaces MLO de control (1, 2 o 3) ---
+  struct CtrlLinkCfg {
+    std::string name;        // "2.4", "5" o "6"
+    std::string bandStr;     // BAND_xGHZ para ChannelSettings
+    FrequencyRange range;    // rango del canal de espectro
+    int width;               // MHz
+  };
+  auto splitCsv = [] (const std::string& str) {
+    std::vector<std::string> out;
+    std::stringstream ss (str);
+    std::string item;
+    while (std::getline (ss, item, ',')) {
+      if (!item.empty ()) out.push_back (item);
+    }
+    return out;
+  };
+
+  NS_ABORT_MSG_IF (ctrlLinks < 1 || ctrlLinks > 3, "--ctrlLinks debe ser 1, 2 o 3: " << ctrlLinks);
+  std::vector<std::string> bandNames = splitCsv (ctrlBands);
+  if (bandNames.empty ()) {
+    const std::vector<std::string> allBands = {"2.4", "5", "6"};
+    bandNames.assign (allBands.begin (), allBands.begin () + ctrlLinks);
+  }
+  NS_ABORT_MSG_IF (bandNames.size () != ctrlLinks,
+                   "--ctrlBands tiene " << bandNames.size () << " banda(s) pero --ctrlLinks=" << ctrlLinks);
+  std::vector<std::string> widthStrs = splitCsv (ctrlWidths);
+  NS_ABORT_MSG_IF (!widthStrs.empty () && widthStrs.size () != ctrlLinks,
+                   "--ctrlWidths tiene " << widthStrs.size () << " ancho(s) pero hay " << ctrlLinks << " enlace(s)");
+
+  std::vector<CtrlLinkCfg> ctrlLinkCfgs;
+  for (uint32_t i = 0; i < ctrlLinks; ++i) {
+    CtrlLinkCfg c;
+    c.name = bandNames[i];
+    std::vector<int> validWidths;
+    int defaultWidth = 20;
+    if (c.name == "2.4") {
+      c.bandStr = "BAND_2_4GHZ"; c.range = WIFI_SPECTRUM_2_4_GHZ; validWidths = {20, 40}; defaultWidth = 20;
+    } else if (c.name == "5") {
+      c.bandStr = "BAND_5GHZ"; c.range = WIFI_SPECTRUM_5_GHZ; validWidths = {20, 40, 80, 160}; defaultWidth = 80;
+    } else if (c.name == "6") {
+      c.bandStr = "BAND_6GHZ"; c.range = WIFI_SPECTRUM_6_GHZ; validWidths = {20, 40, 80, 160, 320}; defaultWidth = 160;
+    } else {
+      NS_ABORT_MSG ("Banda no valida en --ctrlBands (2.4, 5 o 6): " << c.name);
+    }
+    for (const auto& prev : ctrlLinkCfgs) {
+      // Un MLD no puede tener dos enlaces en la misma banda con este modelo
+      // (un canal de espectro por banda).
+      NS_ABORT_MSG_IF (prev.name == c.name, "Banda repetida en --ctrlBands: " << c.name);
+    }
+    c.width = widthStrs.empty () ? defaultWidth : std::atoi (widthStrs[i].c_str ());
+    NS_ABORT_MSG_IF (std::find (validWidths.begin (), validWidths.end (), c.width) == validWidths.end (),
+                     "Ancho no valido para " << c.name << " GHz: " << c.width);
+    ctrlLinkCfgs.push_back (c);
+  }
+  if (controlMlo) {
+    std::cout << "[MLO] Red de control con " << ctrlLinks << " enlace(s):";
+    for (const auto& c : ctrlLinkCfgs) {
+      std::cout << " " << c.name << " GHz=" << c.width << " MHz;";
+    }
+    std::cout << std::endl;
+  }
 
   NS_ASSERT_MSG (numUAVs >= 1, "Se requiere al menos 1 UAV (numUAVs >= 1)");
 
@@ -157,23 +290,30 @@ int main (int argc, char *argv[])
 
   // --- Red de control (backhaul GCS <-> UAV) ---
   // Sin MLO: PHY Yans de un solo enlace (como antes).
-  // Con MLO (--controlMlo=true): PHY de espectro con 3 enlaces por dispositivo.
+  // Con MLO (--controlMlo=true): PHY de espectro con ctrlLinks (1-3) enlaces por dispositivo.
   YansWifiChannelHelper channelControl = YansWifiChannelHelper::Default ();
   YansWifiPhyHelper phyControlYans;
   phyControlYans.SetChannel (channelControl.Create ());
 
-  SpectrumWifiPhyHelper phyControlMlo (3);
+  SpectrumWifiPhyHelper phyControlMlo (ctrlLinks);
   {
     // A diferencia de YansWifiChannelHelper::Default(), el canal de espectro
     // NO trae modelos de perdida/retardo: hay que anadirlos o la distancia
     // entre nodos no tendria ningun efecto.
-    Ptr<MultiModelSpectrumChannel> spectrumChannel = CreateObject<MultiModelSpectrumChannel> ();
-    spectrumChannel->AddPropagationLossModel (CreateObject<LogDistancePropagationLossModel> ());
-    spectrumChannel->SetPropagationDelayModel (CreateObject<ConstantSpeedPropagationDelayModel> ());
-    phyControlMlo.SetChannel (spectrumChannel);
-    phyControlMlo.Set (0, "ChannelSettings", StringValue ("{0, 20, BAND_2_4GHZ, 0}"));
-    phyControlMlo.Set (1, "ChannelSettings", StringValue ("{0, 80, BAND_5GHZ, 0}"));
-    phyControlMlo.Set (2, "ChannelSettings", StringValue ("{0, 160, BAND_6GHZ, 0}"));
+    // Un canal por banda (como en examples/wireless/wifi-eht-network.cc): con un
+    // unico canal compartido, cada trama se entrega y convierte a los PHY de
+    // todas las bandas, lo que multiplica el coste de CPU sin aportar nada al modelo.
+    for (uint32_t i = 0; i < ctrlLinks; ++i) {
+      const CtrlLinkCfg& c = ctrlLinkCfgs[i];
+      Ptr<MultiModelSpectrumChannel> spectrumChannel = CreateObject<MultiModelSpectrumChannel> ();
+      spectrumChannel->AddPropagationLossModel (CreateObject<LogDistancePropagationLossModel> ());
+      spectrumChannel->SetPropagationDelayModel (CreateObject<ConstantSpeedPropagationDelayModel> ());
+      phyControlMlo.AddChannel (spectrumChannel, c.range);
+      phyControlMlo.Set (i, "ChannelSettings",
+                         StringValue ("{0, " + std::to_string (c.width) + ", " + c.bandStr + ", 0}"));
+    }
+    // No procesar senales de interfaces inactivas (ahorra CPU)
+    phyControlMlo.Set ("TrackSignalsFromInactiveInterfaces", BooleanValue (false));
   }
   const WifiPhyHelper& phyControl = controlMlo ? static_cast<const WifiPhyHelper&> (phyControlMlo)
                                                : static_cast<const WifiPhyHelper&> (phyControlYans);
@@ -190,7 +330,7 @@ int main (int argc, char *argv[])
   // Wi-Fi 7 (IEEE 802.11be / EHT). Requiere ns-3 >= 3.40.
   // Por defecto (controlMlo=false) cada dispositivo tiene 1 enlace, asi que el
   // orden/numero de MACs automaticas de NS-3 no cambia. Con --controlMlo=true
-  // los dispositivos de la red de control pasan a tener 3 enlaces (MLO) y
+  // los dispositivos de la red de control pasan a tener ctrlLinks enlaces (MLO) y
   // cambia como se asignan las MACs: ver el volcado de --printMacs.
   wifi.SetStandard (WIFI_STANDARD_80211be);
 
@@ -236,6 +376,7 @@ int main (int argc, char *argv[])
     uavAccessSsids[i] = Ssid (ssidName.str ());
 
     macAccess.SetType ("ns3::ApWifiMac", "Ssid", SsidValue (uavAccessSsids[i]));
+    phyAccess.Set ("ChannelSettings", StringValue (AccessChannelSettings (i)));
     uavAccessDevices.Add (wifi.Install (phyAccess, macAccess, uavNodes.Get (i)));
   }
 
@@ -244,18 +385,21 @@ int main (int argc, char *argv[])
     uint32_t uavIndex = i % numUAVs; // STA(i+1) -> UAV(uavIndex+1)
 
     macAccess.SetType ("ns3::StaWifiMac", "Ssid", SsidValue (uavAccessSsids[uavIndex]), "ActiveProbing", BooleanValue (true));
+    phyAccess.Set ("ChannelSettings", StringValue (AccessChannelSettings (uavIndex)));
     staAccessDevices.Add (wifi.Install (phyAccess, macAccess, staNodes.Get (i)));
   }
 
-  for (uint32_t i = 0; i < numUAVs; ++i) {
-    phyAccess.EnablePcap ("captura-uav" + std::to_string (i + 1), uavAccessDevices.Get (i));
-  }
-  for (uint32_t i = 0; i < numSTAs; ++i) {
-    phyAccess.EnablePcap ("captura-sta" + std::to_string (i + 1), staAccessDevices.Get (i));
+  if (pcap) {
+    for (uint32_t i = 0; i < numUAVs; ++i) {
+      phyAccess.EnablePcap ("captura-uav" + std::to_string (i + 1), uavAccessDevices.Get (i));
+    }
+    for (uint32_t i = 0; i < numSTAs; ++i) {
+      phyAccess.EnablePcap ("captura-sta" + std::to_string (i + 1), staAccessDevices.Get (i));
+    }
   }
 
-    // despues de los wifi.Install de la red de control
-  if (controlMlo) {
+  // despues de los wifi.Install de la red de control
+  if (pcap && controlMlo) {
     phyControlMlo.EnablePcap ("captura-ctrl-gcs", gcsDevice.Get (0));
     phyControlMlo.EnablePcap ("captura-ctrl-uav1", uavControlDevices.Get (0));
   }
@@ -327,11 +471,47 @@ int main (int argc, char *argv[])
   // Iniciar el Watchdog a los 1.0 segundos de simulacion
   Simulator::Schedule (Seconds (1.0), &SincronizarSimulador, &uavNodes, &staNodes, &staAccessDevices, &uavAccessDevices);
 
+
   std::cout << "🌐 Iniciando FANET Dual-Link en NS-3 (" << numUAVs << " UAV(s), "
             << numSTAs << " STA(s), tiempo real)..." << std::endl;
   Simulator::Stop (Seconds (3600.0));
+
+  if (lagCsv) {
+    // Nombre segun la configuracion del escenario, p.ej.
+    //   2AP_2STA_3LINK_40-40-40WIDTHS_24-5-6BANDS.csv   (con MLO)
+    //   2AP_2STA_NOMLO.csv                              (sin MLO)
+    std::string base = std::to_string (numUAVs) + "AP_" + std::to_string (numSTAs) + "STA_";
+    if (controlMlo) {
+      std::string widths, bands;
+      for (const auto& c : ctrlLinkCfgs) {
+        if (!widths.empty ()) { widths += "-"; bands += "-"; }
+        widths += std::to_string (c.width);
+        bands += (c.name == "2.4") ? "24" : c.name;
+      }
+      base += std::to_string (ctrlLinks) + "LINK_" + widths + "WIDTHS_" + bands + "BANDS";
+    } else {
+      base += "NOMLO";
+    }
+    std::filesystem::create_directories (lagDir);
+    // No sobrescribir ejecuciones anteriores del mismo escenario: _2, _3, ...
+    std::filesystem::path csvPath = std::filesystem::path (lagDir) / (base + ".csv");
+    for (int n = 2; std::filesystem::exists (csvPath); ++n) {
+      csvPath = std::filesystem::path (lagDir) / (base + "_" + std::to_string (n) + ".csv");
+    }
+    g_lagCsv.open (csvPath);
+    NS_ABORT_MSG_IF (!g_lagCsv.is_open (), "No se pudo crear el CSV del LAG: " << csvPath);
+    g_lagCsv << "sim_s,lag_s" << std::endl;
+    std::cout << "[LAG] Registrando en " << std::filesystem::absolute (csvPath) << std::endl;
+  }
+
+  g_wall0 = std::chrono::steady_clock::now ();
+  Simulator::Schedule (Seconds (1.0), &LagProbe);
+  
   Simulator::Run ();
   Simulator::Destroy ();
+  if (g_lagCsv.is_open ()) {
+    g_lagCsv.close ();
+  }
 
   return 0;
 }

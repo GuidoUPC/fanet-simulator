@@ -17,16 +17,24 @@ fi
 
 # --- ARGUMENTOS ---
 if [ $# -lt 2 ]; then
-  echo "Uso: sudo ./start_network.sh <N_UAVS> <M_STAS> [CONTROL_MLO]"
+  echo "Uso: sudo ./start_network.sh <N_UAVS> <M_STAS> [CTRL_LINKS] [CTRL_WIDTHS] [CTRL_BANDS]"
   echo "  N_UAVS      : numero de UAVs a desplegar (entero >= 1)"
   echo "  M_STAS      : numero de STAs a desplegar (entero >= 0)"
-  echo "  CONTROL_MLO : 1 = red de control GCS<->UAV con Wi-Fi 7 Multi-Link (3 enlaces), 0 = un enlace (por defecto 0)"
+  echo "  CTRL_LINKS  : enlaces Wi-Fi 7 Multi-Link de la red de control GCS<->UAV: 1, 2 o 3."
+  echo "                0 = sin MLO (un enlace Yans, como antes). Por defecto 0."
+  echo "  CTRL_WIDTHS : solo con MLO, anchos en MHz de cada enlace, en el orden de CTRL_BANDS"
+  echo "                (por defecto 2.4 GHz=20, 5 GHz=80, 6 GHz=160)."
+  echo "                Usa 20,20,20 para que ns-3 aguante el tiempo real con trafico alto (iperf)."
+  echo "  CTRL_BANDS  : solo con MLO, bandas de los enlaces (2.4, 5, 6), p.ej. 5,6."
+  echo "                Por defecto las primeras CTRL_LINKS de 2.4,5,6."
   exit 1
 fi
 
 N_UAVS=$1
 M_STAS=$2
-CONTROL_MLO=${3:-0}
+CTRL_LINKS=${3:-0}
+CTRL_WIDTHS=${4:-}
+CTRL_BANDS=${5:-}
 
 if ! [[ "$N_UAVS" =~ ^[0-9]+$ ]] || [ "$N_UAVS" -lt 1 ]; then
   echo "❌ N_UAVS debe ser un entero >= 1"
@@ -36,18 +44,36 @@ if ! [[ "$M_STAS" =~ ^[0-9]+$ ]]; then
   echo "❌ M_STAS debe ser un entero >= 0"
   exit 1
 fi
-if [ "$CONTROL_MLO" != "0" ] && [ "$CONTROL_MLO" != "1" ]; then
-  echo "❌ CONTROL_MLO debe ser 0 o 1"
+if ! [[ "$CTRL_LINKS" =~ ^[0-3]$ ]]; then
+  echo "❌ CTRL_LINKS debe ser 0 (sin MLO), 1, 2 o 3"
   exit 1
+fi
+if [ -n "$CTRL_WIDTHS" ]; then
+  if ! [[ "$CTRL_WIDTHS" =~ ^[0-9]+(,[0-9]+)*$ ]] || [ "$(tr ',' '\n' <<< "$CTRL_WIDTHS" | wc -l)" -ne "$CTRL_LINKS" ]; then
+    echo "❌ CTRL_WIDTHS debe tener $CTRL_LINKS ancho(s) separados por comas (p.ej. 20,20,20)"
+    exit 1
+  fi
+fi
+if [ -n "$CTRL_BANDS" ]; then
+  if ! [[ "$CTRL_BANDS" =~ ^(2\.4|5|6)(,(2\.4|5|6))*$ ]] || [ "$(tr ',' '\n' <<< "$CTRL_BANDS" | wc -l)" -ne "$CTRL_LINKS" ]; then
+    echo "❌ CTRL_BANDS debe tener $CTRL_LINKS banda(s) de entre 2.4, 5, 6 separadas por comas (p.ej. 5,6)"
+    exit 1
+  fi
 fi
 
 # Direcciones MAC que consume cada dispositivo de la red de control en NS-3:
-#   sin MLO: 1 (la del dispositivo)
-#   con MLO (3 enlaces): 4 (1 de MLD + 1 por cada enlace). La del MLD es la
-#   PRIMERA de cada bloque de 4 (verificado con el volcado --printMacs).
-if [ "$CONTROL_MLO" = "1" ]; then
-  CTRL_BLOCK=4
-  NS3_MLO_FLAG="--controlMlo=true"
+#   sin MLO o MLO con 1 enlace: 1 (la del dispositivo; el enlace la reutiliza)
+#   con MLO de K>=2 enlaces: 1+K (1 de MLD + 1 por cada enlace). La del MLD es la
+#   PRIMERA de cada bloque (ver WifiMacHelper::Create y el volcado --printMacs).
+if [ "$CTRL_LINKS" -ge 1 ]; then
+  if [ "$CTRL_LINKS" -ge 2 ]; then
+    CTRL_BLOCK=$((1 + CTRL_LINKS))
+  else
+    CTRL_BLOCK=1
+  fi
+  NS3_MLO_FLAG="--controlMlo=true --ctrlLinks=$CTRL_LINKS"
+  [ -n "$CTRL_WIDTHS" ] && NS3_MLO_FLAG="$NS3_MLO_FLAG --ctrlWidths=$CTRL_WIDTHS"
+  [ -n "$CTRL_BANDS" ] && NS3_MLO_FLAG="$NS3_MLO_FLAG --ctrlBands=$CTRL_BANDS"
 else
   CTRL_BLOCK=1
   NS3_MLO_FLAG="--controlMlo=false"
@@ -87,7 +113,7 @@ get_assigned_uav() {
 }
 
 # Funcion para calcular la MAC segun el orden EXACTO de Install() en NS-3.
-# Cada dispositivo de la red de control consume CTRL_BLOCK direcciones (1 sin MLO, 4 con MLO);
+# Cada dispositivo de la red de control consume CTRL_BLOCK direcciones (1 sin MLO o con 1 enlace, 1+K con K>=2 enlaces);
 # los dispositivos de acceso son de un solo enlace (1 direccion cada uno):
 #   1) AP de control del GCS                   -> MAC 1 (MLD)
 #   2) STA de control de cada UAV (uav1..uavN)  -> MAC 1 + CTRL_BLOCK*id
